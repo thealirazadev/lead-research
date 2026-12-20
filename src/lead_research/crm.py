@@ -1,7 +1,9 @@
-"""Lead history in SQLite: leads, scores, every message sent, and the suppression list.
+"""Lead history: leads, scores, every message sent, and the suppression list.
 
 The CRM is the record a sales person trusts, so it stores what was actually sent (after the
-approval gate), not drafts. ``export_csv`` produces a file any CRM can import.
+approval gate), not drafts, with each message's ``Message-ID`` so replies and bounces can be
+matched back to the lead. SQLAlchemy Core, so it runs on SQLite (one host) or Postgres. HubSpot
+ids are kept alongside, so syncing to HubSpot is idempotent.
 """
 
 from __future__ import annotations
@@ -9,39 +11,67 @@ from __future__ import annotations
 import csv
 import io
 import json
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import (
+    Column,
+    Engine,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    case,
+    func,
+    select,
+    update,
+)
+from sqlalchemy.dialects import postgresql, sqlite
+
+from teamcore import coerce_engine
+
 from .models import Email, LeadStatus, Scored
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS leads (
-    domain TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    score INTEGER,
-    contact_email TEXT,
-    profile TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    domain TEXT NOT NULL,
-    approval_id TEXT NOT NULL UNIQUE,
-    recipient TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    body TEXT NOT NULL,
-    step INTEGER NOT NULL,
-    sent_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS suppressions (
-    email TEXT PRIMARY KEY,
-    reason TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-"""
+metadata = MetaData()
+leads = Table(
+    "leads",
+    metadata,
+    Column("domain", String(253), primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("score", Integer),
+    Column("contact_email", String(320)),
+    Column("profile", Text, nullable=False),
+    Column("updated_at", String(40), nullable=False),
+    Column("hubspot_company_id", String(32)),
+    Column("hubspot_contact_id", String(32)),
+    Column("hubspot_status", String(16)),
+)
+messages = Table(
+    "messages",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("domain", String(253), nullable=False, index=True),
+    Column("approval_id", String(32), nullable=False, unique=True),
+    Column("message_id", String(255), nullable=False, unique=True),
+    Column("recipient", String(320), nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("body", Text, nullable=False),
+    Column("step", Integer, nullable=False),
+    Column("sent_at", String(40), nullable=False),
+    Column("hubspot_note_id", String(32)),
+)
+suppressions = Table(
+    "suppressions",
+    metadata,
+    Column("email", String(320), primary_key=True),
+    Column("reason", Text, nullable=False),
+    Column("created_at", String(40), nullable=False),
+)
+
+_LOCKED = (LeadStatus.CONTACTED, LeadStatus.REPLIED, LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED)
 
 
 def _now() -> str:
@@ -49,106 +79,215 @@ def _now() -> str:
 
 
 class CRM:
-    def __init__(self, path: str | Path = ":memory:") -> None:
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SCHEMA)
+    def __init__(self, database: Engine | str | Path | None = None) -> None:
+        self.engine, self._owned = coerce_engine(database)
+        metadata.create_all(self.engine)
 
     def close(self) -> None:
-        self._conn.close()
+        if self._owned:
+            self.engine.dispose()
+
+    def _insert(self, table: Table) -> Any:
+        return (postgresql if self.engine.dialect.name == "postgresql" else sqlite).insert(table)
 
     def known(self, domain: str) -> bool:
-        return (
-            self._conn.execute("SELECT 1 FROM leads WHERE domain = ?", (domain,)).fetchone()
-            is not None
-        )
+        with self.engine.connect() as conn:
+            return (
+                conn.execute(select(leads.c.domain).where(leads.c.domain == domain)).first()
+                is not None
+            )
 
     def save_scored(self, scored: Scored) -> None:
         status = LeadStatus.QUALIFIED if scored.qualified else LeadStatus.DISQUALIFIED
-        self._conn.execute(
-            "INSERT INTO leads (domain, name, status, score, contact_email, profile, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(domain) DO UPDATE SET score = excluded.score,"
-            " profile = excluded.profile, updated_at = excluded.updated_at,"
-            " status = CASE WHEN leads.status IN ('contacted', 'replied', 'unsubscribed')"
-            " THEN leads.status ELSE excluded.status END",
-            (
-                scored.profile.domain,
-                scored.profile.name,
-                status,
-                scored.score,
-                scored.profile.contact_email,
-                scored.model_dump_json(),
-                _now(),
-            ),
-        )
+        row = {
+            "domain": scored.profile.domain,
+            "name": scored.profile.name,
+            "status": status.value,
+            "score": scored.score,
+            "contact_email": scored.profile.contact_email,
+            "profile": scored.model_dump_json(),
+            "updated_at": _now(),
+        }
+        statement = self._insert(leads).values(**row)
+        with self.engine.begin() as conn:
+            conn.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[leads.c.domain],
+                    set_={
+                        "score": statement.excluded.score,
+                        "profile": statement.excluded.profile,
+                        "contact_email": statement.excluded.contact_email,
+                        "updated_at": statement.excluded.updated_at,
+                        # Never move a lead backwards once someone has been contacted.
+                        "status": _keep_locked(statement),
+                    },
+                )
+            )
 
     def status(self, domain: str) -> LeadStatus | None:
-        row = self._conn.execute("SELECT status FROM leads WHERE domain = ?", (domain,)).fetchone()
-        return LeadStatus(row["status"]) if row else None
+        with self.engine.connect() as conn:
+            value = conn.execute(select(leads.c.status).where(leads.c.domain == domain)).scalar()
+        return LeadStatus(value) if value else None
 
     def set_status(self, domain: str, status: LeadStatus) -> None:
-        self._conn.execute(
-            "UPDATE leads SET status = ?, updated_at = ? WHERE domain = ?", (status, _now(), domain)
-        )
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(leads)
+                .where(leads.c.domain == domain)
+                .values(status=status.value, updated_at=_now())
+            )
 
-    def record_sent(self, approval_id: str, email: Email) -> None:
-        self._conn.execute(
-            "INSERT INTO messages (domain, approval_id, recipient, subject, body, step, sent_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                email.lead_domain,
-                approval_id,
-                email.to,
-                email.subject,
-                email.body,
-                email.sequence_step,
-                _now(),
-            ),
-        )
+    def record_sent(self, approval_id: str, email: Email, message_id: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                messages.insert().values(
+                    domain=email.lead_domain,
+                    approval_id=approval_id,
+                    message_id=message_id,
+                    recipient=email.to,
+                    subject=email.subject,
+                    body=email.body,
+                    step=email.sequence_step,
+                    sent_at=_now(),
+                )
+            )
         if email.sequence_step == 0:
             self.set_status(email.lead_domain, LeadStatus.CONTACTED)
 
+    def first_message(self, domain: str) -> dict[str, Any] | None:
+        query = select(messages).where(messages.c.domain == domain, messages.c.step == 0)
+        with self.engine.connect() as conn:
+            row = conn.execute(query).mappings().first()
+        return dict(row) if row else None
+
     def first_sent_at(self, domain: str) -> datetime | None:
-        row = self._conn.execute(
-            "SELECT sent_at FROM messages WHERE domain = ? AND step = 0", (domain,)
-        ).fetchone()
-        return datetime.fromisoformat(row["sent_at"]) if row else None
+        first = self.first_message(domain)
+        return datetime.fromisoformat(first["sent_at"]) if first else None
 
     def sent_since(self, since: datetime) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM messages WHERE sent_at >= ?",
-            (since.isoformat(timespec="seconds"),),
-        ).fetchone()
-        return int(row["n"])
+        query = (
+            select(func.count())
+            .select_from(messages)
+            .where(messages.c.sent_at >= since.isoformat(timespec="seconds"))
+        )
+        with self.engine.connect() as conn:
+            return int(conn.execute(query).scalar_one())
+
+    def message_by_id(self, message_id: str) -> dict[str, Any] | None:
+        query = select(messages).where(messages.c.message_id == message_id.strip())
+        with self.engine.connect() as conn:
+            row = conn.execute(query).mappings().first()
+        return dict(row) if row else None
+
+    def domain_for_contact(self, email: str) -> str | None:
+        address = email.strip().lower()
+        with self.engine.connect() as conn:
+            found = conn.execute(
+                select(messages.c.domain).where(func.lower(messages.c.recipient) == address)
+            ).first()
+        return found[0] if found else None
 
     def suppress(self, email: str, reason: str) -> None:
-        self._conn.execute(
-            "INSERT OR IGNORE INTO suppressions (email, reason, created_at) VALUES (?, ?, ?)",
-            (email.strip().lower(), reason, _now()),
-        )
-        self._conn.execute(
-            "UPDATE leads SET status = ? WHERE lower(contact_email) = ?",
-            (LeadStatus.UNSUBSCRIBED, email.strip().lower()),
-        )
+        address = email.strip().lower()
+        with self.engine.begin() as conn:
+            conn.execute(
+                self._insert(suppressions)
+                .values(email=address, reason=reason, created_at=_now())
+                .on_conflict_do_nothing(index_elements=[suppressions.c.email])
+            )
+            conn.execute(
+                update(leads)
+                .where(func.lower(leads.c.contact_email) == address)
+                .values(status=LeadStatus.UNSUBSCRIBED.value, updated_at=_now())
+            )
 
     def suppressed(self, email: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM suppressions WHERE email = ?", (email.strip().lower(),)
-        ).fetchone()
-        return row is not None
+        query = select(suppressions.c.email).where(suppressions.c.email == email.strip().lower())
+        with self.engine.connect() as conn:
+            return conn.execute(query).first() is not None
 
     def leads(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM leads ORDER BY score DESC, domain").fetchall()
+        query = select(leads).order_by(leads.c.score.desc(), leads.c.domain)
+        with self.engine.connect() as conn:
+            rows = conn.execute(query).mappings().all()
         return [{**dict(r), "profile": json.loads(r["profile"])} for r in rows]
 
     def history(self, domain: str) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM messages WHERE domain = ? ORDER BY id", (domain,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        query = select(messages).where(messages.c.domain == domain).order_by(messages.c.id)
+        with self.engine.connect() as conn:
+            return [dict(r) for r in conn.execute(query).mappings()]
+
+    def hubspot_pending(self) -> dict[str, list[dict[str, Any]]]:
+        """What HubSpot does not have yet: new leads, changed statuses and unlogged emails."""
+        wanted = [s.value for s in (LeadStatus.QUALIFIED, *_LOCKED)]
+        with self.engine.connect() as conn:
+            new = (
+                conn.execute(
+                    select(leads)
+                    .where(leads.c.status.in_(wanted), leads.c.hubspot_company_id.is_(None))
+                    .order_by(leads.c.domain)
+                )
+                .mappings()
+                .all()
+            )
+            changed = (
+                conn.execute(
+                    select(leads)
+                    .where(
+                        leads.c.hubspot_contact_id.is_not(None),
+                        (leads.c.hubspot_status.is_(None))
+                        | (leads.c.hubspot_status != leads.c.status),
+                    )
+                    .order_by(leads.c.domain)
+                )
+                .mappings()
+                .all()
+            )
+            emails = (
+                conn.execute(
+                    select(messages, leads.c.hubspot_company_id, leads.c.hubspot_contact_id)
+                    .join(leads, leads.c.domain == messages.c.domain)
+                    .where(
+                        messages.c.hubspot_note_id.is_(None),
+                        leads.c.hubspot_company_id.is_not(None),
+                    )
+                    .order_by(messages.c.id)
+                )
+                .mappings()
+                .all()
+            )
+        return {
+            "new": [dict(r) for r in new],
+            "changed": [dict(r) for r in changed],
+            "emails": [dict(r) for r in emails],
+        }
+
+    def lead(self, domain: str) -> dict[str, Any] | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(select(leads).where(leads.c.domain == domain)).mappings().first()
+        return dict(row) if row else None
+
+    def set_hubspot_ids(self, domain: str, company_id: str, contact_id: str | None) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(leads)
+                .where(leads.c.domain == domain)
+                .values(hubspot_company_id=company_id, hubspot_contact_id=contact_id)
+            )
+
+    def set_hubspot_status(self, domain: str, status: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(leads).where(leads.c.domain == domain).values(hubspot_status=status)
+            )
+
+    def set_hubspot_note(self, message_row_id: int, note_id: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(messages)
+                .where(messages.c.id == message_row_id)
+                .values(hubspot_note_id=note_id)
+            )
 
     def export_csv(self) -> str:
         out = io.StringIO()
@@ -168,3 +307,10 @@ class CRM:
                 ["'" + c if isinstance(c, str) and c[:1] in "=+-@\t\r" else c for c in row]
             )
         return out.getvalue()
+
+
+def _keep_locked(statement: Any) -> Any:
+    return case(
+        (leads.c.status.in_([s.value for s in _LOCKED]), leads.c.status),
+        else_=statement.excluded.status,
+    )

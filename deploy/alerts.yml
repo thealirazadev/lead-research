@@ -1,0 +1,53 @@
+groups:
+  - name: model-calls
+    rules:
+      - alert: ModelErrorRateHigh
+        expr: |
+          sum(rate(llm_calls{outcome="error"}[5m]))
+            / clamp_min(sum(rate(llm_calls[5m])), 1e-9) > 0.10
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "More than 10% of model calls are failing"
+          description: "Check the provider's status and the LLM_* settings; work is being escalated or skipped meanwhile."
+      - alert: ModelInvalidOutputHigh
+        expr: |
+          sum(rate(llm_calls{outcome="invalid"}[15m]))
+            / clamp_min(sum(rate(llm_calls[15m])), 1e-9) > 0.20
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Over 20% of replies fail schema validation"
+          description: "A model or prompt change is producing malformed output."
+      - alert: ModelLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(llm_duration_bucket[10m]))) > 30
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "p95 model latency above 30s"
+      - alert: TokenSpendSpike
+        expr: sum(rate(llm_tokens[1h])) > 3 * sum(rate(llm_tokens[1h] offset 1d))
+        for: 30m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Token use is 3x yesterday's"
+  - name: outreach
+    rules:
+      - alert: BounceRateHigh
+        expr: |
+          sum(increase(events{event="inbound_email",kind="bounce"}[1d]))
+            / clamp_min(sum(increase(events{event="email_sent"}[1d])), 1) > 0.05
+        for: 1h
+        labels: {severity: page}
+        annotations:
+          summary: "More than 5% of outreach is bouncing"
+          description: "Pause sending: high bounce rates hurt the sending domain. Check the contact addresses the enrichment step is accepting."
+      - alert: UnsubscribeRateHigh
+        expr: |
+          sum(increase(events{event="inbound_email",kind="unsubscribe"}[7d]))
+            / clamp_min(sum(increase(events{event="email_sent"}[7d])), 1) > 0.02
+        for: 1h
+        labels: {severity: ticket}
+        annotations:
+          summary: "More than 2% of recipients ask to unsubscribe"
+          description: "The ICP or the drafts are off target; review recent approvals."

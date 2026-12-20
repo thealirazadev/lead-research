@@ -115,3 +115,4 @@ class LeadStatus(StrEnum):
     CONTACTED = "contacted"
     REPLIED = "replied"
     UNSUBSCRIBED = "unsubscribed"
+    BOUNCED = "bounced"

@@ -13,6 +13,8 @@ from typing import Protocol
 
 import httpx
 
+from teamcore.http import request
+
 from .models import Candidate
 
 
@@ -35,10 +37,15 @@ class BraveSearch:
         self._headers = {"X-Subscription-Token": api_key, "Accept": "application/json"}
 
     async def search(self, query: str, count: int = 10) -> list[SearchResult]:
-        response = await self._client.get(
-            self.URL, params={"q": query, "count": min(count, 20)}, headers=self._headers
+        # Rate limits (429) and server errors are retried with backoff; a bad key fails at once.
+        response = await request(
+            self._client,
+            "GET",
+            self.URL,
+            service="brave",
+            params={"q": query, "count": min(count, 20)},
+            headers=self._headers,
         )
-        response.raise_for_status()
         results = response.json().get("web", {}).get("results", [])
         return [
             SearchResult(r.get("title", ""), r["url"], r.get("description", ""))

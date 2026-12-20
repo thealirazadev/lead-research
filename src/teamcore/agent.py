@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 
 from .limits import Budget
 from .llm import LLM, Message
+from .telemetry import metrics_
 from .tracing import Tracer
 
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
@@ -83,7 +85,14 @@ class Agent[OutT: BaseModel]:
         with ctx.tracer.span(f"agent.{self.name}", agent=self.name, run_id=ctx.run_id) as span:
             for attempt in range(self.max_repairs + 1):
                 ctx.budget.check(self.name)
-                completion = await ctx.llm.complete(messages, agent=self.name, schema=self.schema)
+                started = time.perf_counter()
+                try:
+                    completion = await ctx.llm.complete(
+                        messages, agent=self.name, schema=self.schema
+                    )
+                except Exception:
+                    metrics_.llm_call(self.name, "", "error", time.perf_counter() - started, 0, 0)
+                    raise
                 ctx.budget.charge(completion.usage)
                 span.set(
                     attempts=attempt + 1,
@@ -93,9 +102,19 @@ class Agent[OutT: BaseModel]:
                     output_tokens=span.attributes.get("output_tokens", 0)
                     + completion.usage.output_tokens,
                 )
+                elapsed = time.perf_counter() - started
+                usage = completion.usage
                 try:
-                    return self.output.model_validate(extract_json(completion.text))
+                    result = self.output.model_validate(extract_json(completion.text))
                 except (json.JSONDecodeError, ValidationError) as exc:
+                    metrics_.llm_call(
+                        self.name,
+                        completion.model,
+                        "invalid",
+                        elapsed,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                    )
                     error = str(exc)[:1500]
                     if attempt == self.max_repairs:
                         raise AgentOutputError(f"{self.name}: invalid output: {error}") from exc
@@ -107,6 +126,16 @@ class Agent[OutT: BaseModel]:
                             "Send the corrected JSON object only.",
                         },
                     ]
+                    continue
+                metrics_.llm_call(
+                    self.name,
+                    completion.model,
+                    "ok",
+                    elapsed,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                )
+                return result
         raise AssertionError("unreachable")  # pragma: no cover
 
 

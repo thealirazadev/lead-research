@@ -72,10 +72,14 @@ class OpenAICompatible:
         backoff: float = 0.5,
         temperature: float | None = 0.0,
         structured_output: bool = True,
+        max_concurrency: int = 8,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        self._slots = asyncio.Semaphore(max_concurrency)
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
@@ -119,7 +123,8 @@ class OpenAICompatible:
         for attempt in range(self.max_retries + 1):
             response: httpx.Response | None = None
             try:
-                response = await self._client.post(url, json=body)
+                async with self._slots:  # cap in-flight calls per process
+                    response = await self._client.post(url, json=body)
             except httpx.TimeoutException as exc:
                 last_error = f"timeout: {exc}"
             except httpx.TransportError as exc:
@@ -195,3 +200,20 @@ class ScriptedLLM:
 
     def calls_for(self, agent: str) -> list[list[Message]]:
         return [messages for name, messages in self.calls if name == agent]
+
+
+@dataclass
+class FixedLLM:
+    """Always gives the same reply per agent. For load tests and demos, never for evals."""
+
+    replies: dict[str, ScriptItem]
+    delay: float = 0.0
+
+    async def complete(
+        self, messages: Sequence[Message], *, agent: str, schema: Mapping[str, Any] | None = None
+    ) -> Completion:
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if agent not in self.replies:
+            raise LLMError(f"FixedLLM: no reply for agent {agent!r}")
+        return await ScriptedLLM({agent: [self.replies[agent]]}).complete(messages, agent=agent)

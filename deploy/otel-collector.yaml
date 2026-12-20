@@ -1,0 +1,30 @@
+# Receives OTLP from the services and exposes metrics for Prometheus.
+# Point the services at it with OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # Keep OTel names (llm_calls, llm_duration_bucket, events) so the alert rules stay readable.
+    add_metric_suffixes: false
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      # Swap debug for otlp/jaeger, otlp/tempo or your vendor's exporter in production.
+      exporters: [debug]

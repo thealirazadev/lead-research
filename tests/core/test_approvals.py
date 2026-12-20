@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import Engine
 
 from teamcore import AlreadyDecided, ApprovalStatus, ApprovalStore, NotApproved, payload_hash
 
@@ -13,8 +14,8 @@ class Email(BaseModel):
     body: str
 
 
-def test_full_cycle(tmp_path: Path) -> None:
-    store = ApprovalStore(tmp_path / "a.db")
+def test_full_cycle(engine: Engine) -> None:
+    store = ApprovalStore(engine)
     email = Email(to="a@b.co", body="hi")
     req = store.request("email", "Intro to Acme", email)
     assert req.status is ApprovalStatus.PENDING
@@ -55,15 +56,14 @@ def test_rejected_and_final(store: ApprovalStore) -> None:
         store.decide(req.id, approved=True, by=" ")
 
 
-def test_consume_is_exactly_once_across_threads(tmp_path: Path) -> None:
-    path = tmp_path / "a.db"
-    store = ApprovalStore(path)
+def test_consume_is_exactly_once_across_threads(engine: Engine) -> None:
+    store = ApprovalStore(engine)
     req = store.request("deploy", "s", {"v": 1})
     store.decide(req.id, approved=True, by="ar")
     wins: list[str] = []
 
     def worker() -> None:
-        with ApprovalStore(path) as own:
+        with ApprovalStore(engine) as own:
             try:
                 own.consume(req.id, {"v": 1})
                 wins.append("ok")
@@ -82,3 +82,15 @@ def test_consume_is_exactly_once_across_threads(tmp_path: Path) -> None:
 def test_hash_is_order_independent() -> None:
     assert payload_hash({"a": 1, "b": 2}) == payload_hash({"b": 2, "a": 1})
     assert payload_hash(Email(to="x", body="y")) == payload_hash({"to": "x", "body": "y"})
+
+
+def test_list_unused_and_paths(tmp_path: Path) -> None:
+    with ApprovalStore(tmp_path / "x" / "a.db") as store:
+        req = store.request("email", "s", {"x": 1})
+        store.decide(req.id, approved=True, by=" ar ")
+        assert [
+            r.id for r in store.list_requests("email", ApprovalStatus.APPROVED, unused=True)
+        ] == [req.id]
+        store.consume(req.id, {"x": 1})
+        assert store.list_requests("email", unused=True) == []
+        assert store.get(req.id).decided_by == "ar"

@@ -1,8 +1,9 @@
-"""Spans for every pipeline step and model call, exported as JSON lines.
+"""Spans for every pipeline step and model call.
 
-The fields follow OpenTelemetry's span model (trace id, span id, parent, status, attributes), so
-the JSONL can be shipped to any collector. Text attributes pass through a redactor before export,
-so emails, phone numbers and card-like numbers never land in trace files.
+Each span is written to the configured exporters (JSON lines, memory) and, when OpenTelemetry is
+configured (see ``teamcore.telemetry``), mirrored as a real OTel span with the same ids, so traces
+reach any OTLP collector (Jaeger, Tempo, Honeycomb, Datadog). Attributes pass through a redactor
+first, so emails, phone numbers and card-like numbers never leave the process.
 """
 
 from __future__ import annotations
@@ -14,10 +15,13 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
 
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE = re.compile(r"(?<!\w)\+?\d[\d\s().-]{7,}\d(?!\w)")
@@ -98,44 +102,78 @@ class JSONLExporter:
 _current: contextvars.ContextVar[Span | None] = contextvars.ContextVar("span", default=None)
 
 
+def _otel_value(value: Any) -> Any:
+    if isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, list | tuple) and all(isinstance(v, str) for v in value):
+        return list(value)
+    return json.dumps(value, default=str)
+
+
 class Tracer:
     def __init__(
         self,
         *exporters: Exporter,
         redactor: Callable[[str], str] | None = redact,
         service: str = "teamcore",
+        otel: bool = True,
     ) -> None:
         self.exporters = list(exporters)
         self.redactor = redactor
         self.service = service
+        self._otel = otel_trace.get_tracer(service) if otel else None
 
     @contextmanager
     def span(self, name: str, **attributes: Any) -> Iterator[Span]:
         parent = _current.get()
-        span = Span(
-            name=name,
-            trace_id=parent.trace_id if parent else uuid.uuid4().hex,
-            span_id=uuid.uuid4().hex[:16],
-            parent_id=parent.span_id if parent else None,
-            start=time.time(),
-            attributes={"service": self.service, **attributes},
-        )
-        token = _current.set(span)
-        try:
-            yield span
-        except BaseException as exc:
-            span.status = "error"
-            span.error = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            _current.reset(token)
-            span.end = time.time()
-            if self.redactor is not None:
-                span.attributes = _redact_value(span.attributes, self.redactor)
-                if span.error:
-                    span.error = self.redactor(span.error)
-            for exporter in self.exporters:
-                exporter.export(span)
+        with ExitStack() as stack:
+            otel_span = None
+            if self._otel is not None:
+                otel_span = stack.enter_context(
+                    self._otel.start_as_current_span(
+                        name,
+                        end_on_exit=False,
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    )
+                )
+            context = otel_span.get_span_context() if otel_span is not None else None
+            if context is not None and context.is_valid:
+                trace_id, span_id = f"{context.trace_id:032x}", f"{context.span_id:016x}"
+            else:
+                trace_id = parent.trace_id if parent else uuid.uuid4().hex
+                span_id = uuid.uuid4().hex[:16]
+            span = Span(
+                name=name,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_id=parent.span_id if parent else None,
+                start=time.time(),
+                attributes={"service": self.service, **attributes},
+            )
+            token = _current.set(span)
+            try:
+                yield span
+            except BaseException as exc:
+                span.status = "error"
+                span.error = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                _current.reset(token)
+                span.end = time.time()
+                if self.redactor is not None:
+                    span.attributes = _redact_value(span.attributes, self.redactor)
+                    if span.error:
+                        span.error = self.redactor(span.error)
+                if otel_span is not None:
+                    otel_span.set_attributes(
+                        {k: _otel_value(v) for k, v in span.attributes.items() if v is not None}
+                    )
+                    if span.status == "error":
+                        otel_span.set_status(Status(StatusCode.ERROR, span.error))
+                    otel_span.end()
+                for exporter in self.exporters:
+                    exporter.export(span)
 
 
 def current_span() -> Span | None:

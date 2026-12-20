@@ -52,3 +52,40 @@ code from the campaign's weights, so each point can be explained.
 
 The contact must be a role address published on the company's own domain. The system does not
 look for personal email addresses, by design.
+
+## Postgres for anything shared
+
+The CRM, the approval queue and the rate limits use SQLAlchemy Core, so one host can run on a
+SQLite file and anything with more than one worker or replica uses Postgres. The review screen,
+the sender and the inbox reader can then run as separate processes against one database, and the
+"consume an approval once" rule still holds because it is a single conditional `UPDATE`.
+
+## Matching replies by Message-ID
+
+Every sent email gets its own `Message-ID`, stored with the message. Replies and delivery reports
+quote it, so a reply from a colleague at the same company, or from a different address, still
+finds the right lead. The sender's address is only the fallback.
+
+## Opt-outs win over tidy records
+
+An unsubscribe request suppresses the address even when it matches no lead, and a reply never
+moves a lead out of unsubscribed or bounced. A hard bounce suppresses the address at once, because
+repeated sends to dead addresses damage the sending domain for every future campaign.
+
+## Keywords, not "read"
+
+The inbox reader tags processed mail with the IMAP keyword `$LeadResearch` and reads with
+`BODY.PEEK`, so it never marks anything as read: a person still sees each reply as new. Servers
+that don't allow custom keywords fall back to `\Seen`.
+
+## HubSpot is a mirror
+
+HubSpot gets companies, contacts, lead status and a note per sent email, one way. Suppression and
+approvals stay in the local database, because they decide what may be sent and must not depend on
+a third-party API being reachable or on someone editing a field there.
+
+## Reviews in a browser, sending on a schedule
+
+Approving in the review screen only records the decision. Sending is a separate scheduled job
+that re-checks suppression, status, timing and the daily cap at send time. A reviewer who approves
+on Monday a follow-up for a lead that replied on Tuesday sends nothing.

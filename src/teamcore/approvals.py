@@ -3,17 +3,16 @@
 A side effect (sending an email, submitting an application, deploying) goes through
 ``ApprovalStore.consume(request_id, payload)``. It succeeds only when a person approved that exact
 payload and nobody has used the approval yet. Editing the payload after approval changes its hash
-and voids the approval; consuming is a single conditional UPDATE, so two workers cannot both send.
+and voids the approval; consuming is a single conditional UPDATE, so two workers cannot both act.
+
+Works on SQLite and Postgres (see ``teamcore.db``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -21,6 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from sqlalchemy import Column, Engine, Index, MetaData, String, Table, Text, select, update
+from sqlalchemy.engine import RowMapping
+
+from .db import coerce_engine
 
 
 class ApprovalStatus(StrEnum):
@@ -68,37 +71,33 @@ class ApprovalRequest:
     consumed_at: str | None
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS approvals (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    payload_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    decided_at TEXT,
-    decided_by TEXT,
-    note TEXT,
-    consumed_at TEXT
-);
-CREATE INDEX IF NOT EXISTS approvals_status ON approvals(kind, status);
-"""
+metadata = MetaData()
+approvals = Table(
+    "approvals",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("kind", String(64), nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("payload", Text, nullable=False),
+    Column("payload_hash", String(64), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("created_at", String(40), nullable=False),
+    Column("decided_at", String(40)),
+    Column("decided_by", String(200)),
+    Column("note", Text),
+    Column("consumed_at", String(40)),
+    Index("approvals_kind_status", "kind", "status"),
+)
 
 
 class ApprovalStore:
-    def __init__(self, path: str | Path = ":memory:") -> None:
-        self.path = str(path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        if self.path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
+    def __init__(self, database: Engine | str | Path | None = None) -> None:
+        self.engine, self._owned = coerce_engine(database)
+        metadata.create_all(self.engine)
 
     def close(self) -> None:
-        self._conn.close()
+        if self._owned:
+            self.engine.dispose()
 
     def __enter__(self) -> ApprovalStore:
         return self
@@ -106,55 +105,49 @@ class ApprovalStore:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._conn
-        except BaseException:  # pragma: no cover - only on a failing UPDATE
-            self._conn.execute("ROLLBACK")
-            raise
-        self._conn.execute("COMMIT")
-
     def request(
         self, kind: str, subject: str, payload: BaseModel | dict[str, Any]
     ) -> ApprovalRequest:
         data = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
         request_id = uuid.uuid4().hex
-        self._conn.execute(
-            "INSERT INTO approvals (id, kind, subject, payload, payload_hash, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                request_id,
-                kind,
-                subject,
-                json.dumps(data, sort_keys=True, default=str),
-                payload_hash(data),
-                ApprovalStatus.PENDING,
-                _now(),
-            ),
-        )
+        with self.engine.begin() as conn:
+            conn.execute(
+                approvals.insert().values(
+                    id=request_id,
+                    kind=kind,
+                    subject=subject,
+                    payload=json.dumps(data, sort_keys=True, default=str),
+                    payload_hash=payload_hash(data),
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=_now(),
+                )
+            )
         return self.get(request_id)
 
     def get(self, request_id: str) -> ApprovalRequest:
-        row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (request_id,)).fetchone()
-        if row is None:
+        with self.engine.connect() as conn:
+            row = conn.execute(select(approvals).where(approvals.c.id == request_id)).mappings()
+            found = row.first()
+        if found is None:
             raise NotApproved(f"no approval request {request_id}")
-        return _row(row)
+        return _row(found)
 
     def list_requests(
-        self, kind: str | None = None, status: ApprovalStatus | None = None
+        self,
+        kind: str | None = None,
+        status: ApprovalStatus | None = None,
+        *,
+        unused: bool = False,
     ) -> list[ApprovalRequest]:
-        query = "SELECT * FROM approvals WHERE 1=1"
-        params: list[str] = []
+        query = select(approvals).order_by(approvals.c.created_at, approvals.c.id)
         if kind is not None:
-            query += " AND kind = ?"
-            params.append(kind)
+            query = query.where(approvals.c.kind == kind)
         if status is not None:
-            query += " AND status = ?"
-            params.append(status)
-        rows = self._conn.execute(query + " ORDER BY created_at", params).fetchall()
-        return [_row(r) for r in rows]
+            query = query.where(approvals.c.status == status.value)
+        if unused:
+            query = query.where(approvals.c.consumed_at.is_(None))
+        with self.engine.connect() as conn:
+            return [_row(r) for r in conn.execute(query).mappings()]
 
     def decide(
         self, request_id: str, *, approved: bool, by: str, note: str | None = None
@@ -162,11 +155,12 @@ class ApprovalStore:
         if not by.strip():
             raise ValueError("a decision needs the reviewer's name")
         status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
-        with self._tx() as conn:
+        with self.engine.begin() as conn:
             updated = conn.execute(
-                "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, note = ?"
-                " WHERE id = ? AND status = ?",
-                (status, _now(), by, note, request_id, ApprovalStatus.PENDING),
+                update(approvals)
+                .where(approvals.c.id == request_id)
+                .where(approvals.c.status == ApprovalStatus.PENDING.value)
+                .values(status=status.value, decided_at=_now(), decided_by=by.strip(), note=note)
             ).rowcount
         if updated == 0:
             current = self.get(request_id)  # raises NotApproved when missing
@@ -176,11 +170,14 @@ class ApprovalStore:
     def consume(self, request_id: str, payload: BaseModel | dict[str, Any]) -> ApprovalRequest:
         """Use an approval once, for exactly the payload that was approved."""
         expected = payload_hash(payload)
-        with self._tx() as conn:
+        with self.engine.begin() as conn:
             updated = conn.execute(
-                "UPDATE approvals SET consumed_at = ? WHERE id = ? AND status = ?"
-                " AND payload_hash = ? AND consumed_at IS NULL",
-                (_now(), request_id, ApprovalStatus.APPROVED, expected),
+                update(approvals)
+                .where(approvals.c.id == request_id)
+                .where(approvals.c.status == ApprovalStatus.APPROVED.value)
+                .where(approvals.c.payload_hash == expected)
+                .where(approvals.c.consumed_at.is_(None))
+                .values(consumed_at=_now())
             ).rowcount
         if updated == 1:
             return self.get(request_id)
@@ -192,7 +189,7 @@ class ApprovalStore:
         raise NotApproved(f"{request_id} was approved for a different payload")
 
 
-def _row(row: sqlite3.Row) -> ApprovalRequest:
+def _row(row: RowMapping) -> ApprovalRequest:
     return ApprovalRequest(
         id=row["id"],
         kind=row["kind"],

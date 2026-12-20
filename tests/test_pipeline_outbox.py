@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
 from lead_research import cli
 from lead_research.crm import CRM
@@ -199,10 +200,12 @@ def test_tampered_payload_is_not_sent(stores, tmp_path: Path) -> None:  # type: 
     crm, approvals = stores
     first, _ = _queue(approvals, crm)
     approvals.decide(first, approved=True, by="ar")
-    approvals._conn.execute(  # someone edits the stored draft after approval
-        "UPDATE approvals SET payload = json_set(payload, '$.body', 'changed') WHERE id = ?",
-        (first,),
-    )
+    payload = {**approvals.get(first).payload, "body": "changed"}
+    with approvals.engine.begin() as conn:  # someone edits the stored draft after approval
+        conn.execute(
+            text("UPDATE approvals SET payload = :p WHERE id = :id"),
+            {"p": json.dumps(payload), "id": first},
+        )
     report = send_due(approvals, crm, OutboxDir(tmp_path), SENDER)
     assert "different payload" in report.held[first]
     with pytest.raises(NotApproved):
@@ -237,8 +240,10 @@ def test_cli_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("LEADS_DB", str(tmp_path / "leads.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(cli, "VAR", tmp_path)
     campaign = Path(__file__).resolve().parents[1] / "examples" / "campaign.toml"
-    with ApprovalStore(tmp_path / "approvals.db") as approvals:
+    with ApprovalStore(tmp_path / "leads.db") as approvals:
         draft = OutreachDraft(subject="Hello", body="Body", follow_ups=[])
         (email,) = emails_for(draft, SENDER, "hello@northwind.test", "northwind.test")
         request = approvals.request("outreach_email", "step 0", email)
@@ -254,7 +259,7 @@ def test_cli_flow(
     assert cli.main(["replied", "northwind.test"]) == 0
     assert cli.main(["export"]) == 0
     assert "domain,name" in capsys.readouterr().out
-    with ApprovalStore(tmp_path / "approvals.db") as approvals:
+    with ApprovalStore(tmp_path / "leads.db") as approvals:
         other = approvals.request("outreach_email", "x", email).id
     assert cli.main(["reject", other, "--by", "ar", "--note", "tone"]) == 0
     monkeypatch.delenv("LEADS_USER_AGENT", raising=False)
@@ -274,6 +279,8 @@ def test_cli_run(
     from lead_research.pipeline import RunReport
 
     monkeypatch.setenv("LEADS_DB", str(tmp_path / "leads.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(cli, "VAR", tmp_path)
     monkeypatch.setenv("LEADS_USER_AGENT", "TestBot/1.0 (+https://example.dev/bot)")
     monkeypatch.setenv("BRAVE_API_KEY", "k")
     seen: dict[str, object] = {}

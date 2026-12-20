@@ -1,0 +1,62 @@
+# Copy .env.example to .env and set LLM_*, APPROVERS, LEADS_API_TOKEN and POSTGRES_PASSWORD first.
+#   docker compose up --build                               # approvals screen + Postgres
+#   docker compose --profile observability up --build       # plus collector and Prometheus
+# The batch commands run in the same image, from cron or a scheduler, e.g.:
+#   docker compose run --rm lead-research run /app/examples/campaign.toml --seeds /data/seeds.txt
+#   docker compose run --rm lead-research send /app/examples/campaign.toml --smtp
+#   docker compose run --rm lead-research inbox
+#   docker compose run --rm lead-research hubspot-sync
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: leads
+      POSTGRES_USER: leads
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U leads -d leads"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  lead-research:
+    build: .
+    command: ["serve", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://leads:${POSTGRES_PASSWORD}@postgres:5432/leads
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"  # loopback only; put a reverse proxy with TLS in front
+    volumes:
+      - lead-var:/app/var
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  otel-collector:
+    profiles: [observability]
+    image: otel/opentelemetry-collector-contrib:0.116.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+
+volumes:
+  postgres-data:
+  lead-var:
