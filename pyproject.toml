@@ -1,0 +1,61 @@
+[project]
+name = "lead-research"
+version = "0.1.0"
+description = "Sales lead research agents: public-web prospecting, evidence-checked scoring, approved outreach only."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "httpx>=0.28,<1",
+    "pydantic>=2.10,<3",
+]
+
+[project.scripts]
+lead-research = "lead_research.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9,<10",
+    "pytest-asyncio>=1.3,<2",
+    "pytest-cov>=7,<8",
+    "respx>=0.22,<1",
+    "ruff>=0.14,<1",
+    "mypy>=1.18,<2",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lead_research", "src/teamcore"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "S", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lead_research", "teamcore"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "RUF012"]
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+packages = ["lead_research", "teamcore"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--import-mode=importlib"
+filterwarnings = ["error"]
+
+[tool.coverage.report]
+exclude_also = ['if __name__ == "__main__":', "if TYPE_CHECKING:", "raise NotImplementedError"]

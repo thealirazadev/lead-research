@@ -1,0 +1,31 @@
+# Example campaign: a Shopify performance agency looking for mid-size DTC brands.
+
+[icp]
+offer = "We make Shopify stores load in under two seconds, which usually lifts conversion."
+industries = ["direct-to-consumer retail", "apparel", "home goods"]
+regions = ["United States", "Canada"]
+min_score = 60
+max_leads = 10
+exclude_domains = ["shopify.com", "amazon.com"]
+
+[[icp.criteria]]
+name = "uses_shopify"
+description = "The store runs on Shopify"
+weight = 5
+required = true
+
+[[icp.criteria]]
+name = "sells_physical_products"
+description = "Sells physical products online directly to consumers"
+weight = 3
+
+[[icp.criteria]]
+name = "north_america"
+description = "Based in the United States or Canada"
+weight = 2
+
+[sender]
+name = "Jordan Lee"
+company = "Example Studio"
+email = "jordan@example.dev"
+postal_address = "123 Example Street, Austin, TX 78701, USA"
