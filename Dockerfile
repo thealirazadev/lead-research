@@ -10,10 +10,10 @@ RUN uv sync --frozen --no-dev
 FROM python:3.12-slim
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
+# Runtime state (SQLite, traces) goes to /app/var; mount a volume there to keep it.
+RUN mkdir -p /app/var && chown app:app /app/var
 COPY --from=build --chown=app:app /app /app
 ENV PATH="/app/.venv/bin:${PATH}" PYTHONUNBUFFERED=1
 USER app
-# Runtime state (SQLite, traces) goes to /app/var; mount a volume there to keep it.
-RUN mkdir -p /app/var
 ENTRYPOINT ["lead-research"]
 CMD ["--help"]
