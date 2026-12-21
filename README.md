@@ -148,7 +148,8 @@ docker build -t lead-research . && docker run --rm lead-research eval
 ## Under the hood: teamcore
 
 `src/teamcore` is the small core shared by all five agent repos. It is vendored (copied in, the
-same in every repo) so this repo's tests, CI and image depend on nothing outside it.
+same in every repo) so this repo's tests, CI and image depend on nothing outside it. A test fails
+if this copy drifts from the others; `scripts/sync_core.py` copies a change across.
 
 - **Models propose, code decides.** An `Agent` takes instructions and returns one validated
   pydantic object; a reply that fails validation goes back once with the error. Agents never act.
@@ -164,15 +165,17 @@ same in every repo) so this repo's tests, CI and image depend on nothing outside
 - **Budgets and caps.** Every run has a cap on model calls (and optionally tokens); revise loops
   have fixed caps on top. The model client caps in-flight calls per process.
 - **Retries where they belong.** Model and third-party HTTP calls retry 429s, 5xx and timeouts
-  with backoff, jitter and `Retry-After`; other errors fail at once with the status.
+  with backoff, jitter and `Retry-After`; other errors fail at once with the status. A request that
+  creates something is never repeated once it may have taken effect.
 - **Observability.** Every step is a span and every model call records latency, tokens and outcome.
   Set `OTEL_EXPORTER_OTLP_ENDPOINT` and traces and metrics go to any OpenTelemetry collector;
   `deploy/` has a collector config, a Prometheus config and alert rules. Emails, phone numbers and
   card-like numbers are masked before anything leaves the process.
 - **Secrets from files.** Any secret setting also reads `<NAME>_FILE` (Docker and Kubernetes
   secrets), which wins over the variable.
-- **HTTP services.** Shared building blocks: bearer auth, rate limits stored in the database (so
-  they hold across replicas), `/healthz` and `/readyz`, and strict security headers.
+- **HTTP services.** Shared building blocks: bearer auth, rate limits and failed sign-in throttling
+  per client address stored in the database (so they hold across replicas), paged lists, routes
+  that never block the event loop, `/healthz` and `/readyz`, and strict security headers.
 - **Any OpenAI-compatible model.** `LLM_MODEL`, `LLM_BASE_URL` and `LLM_API_KEY` select OpenAI,
   [llm-gateway](https://github.com/thealirazadev/llm-gateway), vLLM or Ollama.
 - **Offline tests and evals.** `ScriptedLLM` replays fixed replies per agent, so every test and

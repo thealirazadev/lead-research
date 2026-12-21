@@ -7,14 +7,20 @@ The model proposes; code checks every proposal against what was actually fetched
 * a contact address must be a role address (hello@, sales@) published on the company's own site;
 * the score is computed in code from criterion weights, so each point is explained;
 * drafts become approval requests. Sending is a separate step that requires a person's approval.
+
+Companies are researched a few at a time (``concurrency``); the fetcher still keeps to one
+request per host at a time. A company whose site is down or refuses us is skipped with the reason,
+and the run carries on.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+import httpx
 from pydantic import BaseModel, Field
 
 from teamcore import (
@@ -24,6 +30,7 @@ from teamcore import (
     ApprovalStore,
     Budget,
     BudgetExceeded,
+    IntegrationError,
     LLMError,
     RunContext,
     Tracer,
@@ -237,7 +244,10 @@ class LeadResearch:
         tracer: Tracer | None = None,
         max_model_calls: int = 120,
         pages_per_company: int = 3,
+        concurrency: int = 4,
     ) -> None:
+        if concurrency < 1:
+            raise ValueError("concurrency must be >= 1")
         self.llm = llm
         self.fetcher = fetcher
         self.crm = crm
@@ -246,6 +256,7 @@ class LeadResearch:
         self.tracer = tracer or Tracer(service="lead-research")
         self.max_model_calls = max_model_calls
         self.pages_per_company = pages_per_company
+        self.concurrency = concurrency
 
     async def discover(self, ctx: RunContext, icp: ICP) -> list[Candidate]:
         if self.search is None:
@@ -308,8 +319,23 @@ class LeadResearch:
         ids = []
         for email in emails_for(draft, sender, to, scored.profile.domain):
             subject = f"{scored.profile.name}: step {email.sequence_step}"
-            ids.append(self.approvals.request("outreach_email", subject, email).id)
+            request = await asyncio.to_thread(
+                self.approvals.request, "outreach_email", subject, email
+            )
+            ids.append(request.id)
         return ids
+
+    async def _research_one(
+        self, ctx: RunContext, icp: ICP, candidate: Candidate, slots: asyncio.Semaphore
+    ) -> Scored | str:
+        """The scored lead, or why it was skipped. One company's failure never stops the run."""
+        async with slots:
+            try:
+                return await self.research(ctx, icp, candidate)
+            except (FetchRefused, AgentOutputError, LLMError, BudgetExceeded) as exc:
+                return str(exc)
+            except (httpx.HTTPError, IntegrationError) as exc:
+                return f"site unavailable: {type(exc).__name__}: {exc}"
 
     async def run(
         self, icp: ICP, sender: Sender, seeds: list[Candidate] | None = None
@@ -321,21 +347,21 @@ class LeadResearch:
             excluded = {d.lower() for d in icp.exclude_domains}
             unique = {c.domain: c for c in candidates if c.domain and c.domain not in excluded}
             report.candidates = len(unique)
-            for domain, candidate in unique.items():
-                if self.crm.known(domain):
-                    report.skipped[domain] = "already in CRM"
+            known = await asyncio.to_thread(self.crm.known_domains, list(unique))
+            for domain in known:
+                report.skipped[domain] = "already in CRM"
+            fresh = [c for d, c in unique.items() if d not in known]
+            slots = asyncio.Semaphore(self.concurrency)
+            outcomes = await asyncio.gather(
+                *(self._research_one(ctx, icp, candidate, slots) for candidate in fresh)
+            )
+            for candidate, outcome in zip(fresh, outcomes, strict=True):
+                if isinstance(outcome, str):
+                    report.skipped[candidate.domain] = outcome
                     continue
-                try:
-                    scored = await self.research(ctx, icp, candidate)
-                except (FetchRefused, AgentOutputError, LLMError) as exc:
-                    report.skipped[domain] = str(exc)
-                    continue
-                except BudgetExceeded as exc:
-                    report.skipped[domain] = str(exc)
-                    break
-                report.profiled.append(domain)
-                report.scored.append(scored)
-                self.crm.save_scored(scored)
+                report.profiled.append(candidate.domain)
+                report.scored.append(outcome)
+                await asyncio.to_thread(self.crm.save_scored, outcome)
 
             best = sorted(report.qualified, key=lambda s: -s.score)[: icp.max_leads]
             for scored in best:
@@ -343,7 +369,7 @@ class LeadResearch:
                 if to is None:
                     report.skipped[scored.profile.domain] = "qualified, but no published contact"
                     continue
-                if self.crm.suppressed(to):
+                if await asyncio.to_thread(self.crm.suppressed, to):
                     report.skipped[scored.profile.domain] = "contact is on the suppression list"
                     continue
                 try:

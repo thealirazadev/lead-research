@@ -1,7 +1,10 @@
 """Polite, public-only fetching.
 
 * Only http(s) on public addresses: hosts that resolve to private, loopback or link-local
-  addresses are refused, so a crafted search result cannot reach internal services.
+  addresses are refused, so a crafted search result cannot reach internal services. The host is
+  resolved once and the connection goes to that checked address (TLS still verifies the real
+  host name), so a DNS answer that changes between the check and the request (DNS rebinding)
+  can't redirect it.
 * robots.txt is honoured for our user agent; a robots file that cannot be read means "don't".
 * One request per host per ``min_interval`` seconds, a size cap, and a timeout.
 * Pages behind a login are never requested; we have no credentials and send no cookies.
@@ -13,10 +16,10 @@ import asyncio
 import ipaddress
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -24,6 +27,10 @@ import httpx
 
 class FetchRefused(Exception):
     """The URL is not ours to fetch (robots, private address, scheme, size)."""
+
+
+class HostRefused(FetchRefused):
+    """The host is not public (or doesn't resolve): never fetched, robots.txt included."""
 
 
 class _Text(HTMLParser):
@@ -88,16 +95,20 @@ class StaticFetcher:
         return Page(url, self.pages[url])
 
 
-def _public_host(host: str) -> bool:
+Resolver = Callable[[str], Awaitable[str | None]]
+
+
+async def public_address(host: str) -> str | None:
+    """The address to connect to for ``host``, after checking that every address it resolves to
+    is public. Raises FetchRefused otherwise."""
     try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        return False
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if not address.is_global:
-            return False
-    return bool(infos)
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise HostRefused(f"{host} does not resolve") from exc
+    addresses = [str(info[4][0]) for info in infos]
+    if not addresses or not all(ipaddress.ip_address(a).is_global for a in addresses):
+        raise HostRefused(f"{host} is not a public host")
+    return addresses[0]
 
 
 class PoliteFetcher:
@@ -109,7 +120,7 @@ class PoliteFetcher:
         timeout: float = 15.0,
         max_bytes: int = 2_000_000,
         client: httpx.AsyncClient | None = None,
-        host_check: Callable[[str], bool] = _public_host,
+        resolver: Resolver = public_address,
     ) -> None:
         if "+" not in user_agent and "@" not in user_agent:
             raise ValueError(
@@ -121,7 +132,7 @@ class PoliteFetcher:
         self._client = client or httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, headers={"User-Agent": user_agent}
         )
-        self._host_check = host_check
+        self._resolve = resolver
         self._robots: dict[str, RobotFileParser | None] = {}
         self._last: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -135,8 +146,6 @@ class PoliteFetcher:
             raise FetchRefused(f"not an http(s) URL: {url}")
         if parts.username or parts.password:
             raise FetchRefused("URLs with credentials are not fetched")
-        if not self._host_check(parts.hostname):
-            raise FetchRefused(f"{parts.hostname} is not a public host")
         return f"{parts.scheme}://{parts.netloc}"
 
     async def _wait_turn(self, origin: str) -> None:
@@ -149,19 +158,36 @@ class PoliteFetcher:
 
     async def _get(self, url: str) -> httpx.Response:
         origin = self._check_url(url)
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        address = await self._resolve(host)
+        target, headers, extensions = url, {}, {}
+        if address and address != host:  # connect to the address that was checked
+            pinned = f"[{address}]" if ":" in address else address
+            netloc = f"{pinned}:{parts.port}" if parts.port else pinned
+            target = urlunsplit(parts._replace(netloc=netloc))
+            headers["Host"] = parts.netloc
+            if parts.scheme == "https":
+                extensions["sni_hostname"] = host  # TLS verifies the certificate for the host
         await self._wait_turn(origin)
-        async with self._client.stream("GET", url) as response:
-            body = b""
+        async with self._client.stream(
+            "GET", target, headers=headers, extensions=extensions
+        ) as response:
+            body = bytearray()
             async for chunk in response.aiter_bytes():
                 body += chunk
                 if len(body) > self.max_bytes:
                     raise FetchRefused(f"{url} is larger than {self.max_bytes} bytes")
-            return httpx.Response(response.status_code, headers=response.headers, content=body)
+            return httpx.Response(
+                response.status_code, headers=response.headers, content=bytes(body)
+            )
 
     async def _load_robots(self, origin: str) -> RobotFileParser | None:
         """The site's robots rules, or None when they cannot be read (treated as "keep out")."""
         try:
             response = await self._get(f"{origin}/robots.txt")
+        except HostRefused:
+            raise
         except (httpx.HTTPError, FetchRefused):
             return None
         if response.status_code in (401, 403) or response.status_code >= 500:

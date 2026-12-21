@@ -30,7 +30,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import postgresql, sqlite
 
-from teamcore import coerce_engine
+from teamcore import coerce_engine, create_tables
 
 from .models import Email, LeadStatus, Scored
 
@@ -81,7 +81,7 @@ def _now() -> str:
 class CRM:
     def __init__(self, database: Engine | str | Path | None = None) -> None:
         self.engine, self._owned = coerce_engine(database)
-        metadata.create_all(self.engine)
+        create_tables(metadata, self.engine)
 
     def close(self) -> None:
         if self._owned:
@@ -96,6 +96,14 @@ class CRM:
                 conn.execute(select(leads.c.domain).where(leads.c.domain == domain)).first()
                 is not None
             )
+
+    def known_domains(self, domains: list[str]) -> set[str]:
+        """Which of ``domains`` are already in the CRM, in one query."""
+        if not domains:
+            return set()
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(leads.c.domain).where(leads.c.domain.in_(domains)))
+            return {row[0] for row in rows}
 
     def save_scored(self, scored: Scored) -> None:
         status = LeadStatus.QUALIFIED if scored.qualified else LeadStatus.DISQUALIFIED
@@ -206,8 +214,11 @@ class CRM:
         with self.engine.connect() as conn:
             return conn.execute(query).first() is not None
 
-    def leads(self) -> list[dict[str, Any]]:
-        query = select(leads).order_by(leads.c.score.desc(), leads.c.domain)
+    def leads(self, limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        """Best score first; ``limit``/``offset`` page through a large CRM."""
+        query = (
+            select(leads).order_by(leads.c.score.desc(), leads.c.domain).limit(limit).offset(offset)
+        )
         with self.engine.connect() as conn:
             rows = conn.execute(query).mappings().all()
         return [{**dict(r), "profile": json.loads(r["profile"])} for r in rows]
@@ -217,50 +228,40 @@ class CRM:
         with self.engine.connect() as conn:
             return [dict(r) for r in conn.execute(query).mappings()]
 
-    def hubspot_pending(self) -> dict[str, list[dict[str, Any]]]:
-        """What HubSpot does not have yet: new leads, changed statuses and unlogged emails."""
+    def hubspot_new(self) -> list[dict[str, Any]]:
+        """Leads HubSpot does not have yet."""
         wanted = [s.value for s in (LeadStatus.QUALIFIED, *_LOCKED)]
+        query = (
+            select(leads)
+            .where(leads.c.status.in_(wanted), leads.c.hubspot_company_id.is_(None))
+            .order_by(leads.c.domain)
+        )
         with self.engine.connect() as conn:
-            new = (
-                conn.execute(
-                    select(leads)
-                    .where(leads.c.status.in_(wanted), leads.c.hubspot_company_id.is_(None))
-                    .order_by(leads.c.domain)
-                )
-                .mappings()
-                .all()
+            return [dict(r) for r in conn.execute(query).mappings()]
+
+    def hubspot_changed(self) -> list[dict[str, Any]]:
+        """Leads whose status changed since HubSpot last heard."""
+        query = (
+            select(leads)
+            .where(
+                leads.c.hubspot_contact_id.is_not(None),
+                (leads.c.hubspot_status.is_(None)) | (leads.c.hubspot_status != leads.c.status),
             )
-            changed = (
-                conn.execute(
-                    select(leads)
-                    .where(
-                        leads.c.hubspot_contact_id.is_not(None),
-                        (leads.c.hubspot_status.is_(None))
-                        | (leads.c.hubspot_status != leads.c.status),
-                    )
-                    .order_by(leads.c.domain)
-                )
-                .mappings()
-                .all()
-            )
-            emails = (
-                conn.execute(
-                    select(messages, leads.c.hubspot_company_id, leads.c.hubspot_contact_id)
-                    .join(leads, leads.c.domain == messages.c.domain)
-                    .where(
-                        messages.c.hubspot_note_id.is_(None),
-                        leads.c.hubspot_company_id.is_not(None),
-                    )
-                    .order_by(messages.c.id)
-                )
-                .mappings()
-                .all()
-            )
-        return {
-            "new": [dict(r) for r in new],
-            "changed": [dict(r) for r in changed],
-            "emails": [dict(r) for r in emails],
-        }
+            .order_by(leads.c.domain)
+        )
+        with self.engine.connect() as conn:
+            return [dict(r) for r in conn.execute(query).mappings()]
+
+    def hubspot_emails(self) -> list[dict[str, Any]]:
+        """Sent emails not logged in HubSpot yet, for leads HubSpot has."""
+        query = (
+            select(messages, leads.c.hubspot_company_id, leads.c.hubspot_contact_id)
+            .join(leads, leads.c.domain == messages.c.domain)
+            .where(messages.c.hubspot_note_id.is_(None), leads.c.hubspot_company_id.is_not(None))
+            .order_by(messages.c.id)
+        )
+        with self.engine.connect() as conn:
+            return [dict(r) for r in conn.execute(query).mappings()]
 
     def lead(self, domain: str) -> dict[str, Any] | None:
         with self.engine.connect() as conn:

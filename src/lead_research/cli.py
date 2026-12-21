@@ -21,6 +21,7 @@ from teamcore import (
     JSONLExporter,
     LLMSettings,
     Tracer,
+    close,
     configure,
     secret,
 )
@@ -126,14 +127,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"sent {len(sent.sent)}")
             for request_id, reason in sent.held.items():
                 print(f"held {request_id}: {reason}")
-            return 0
+            for request_id, reason in sent.failed.items():
+                print(f"failed {request_id}: {reason}", file=sys.stderr)
+            return 1 if sent.failed else 0
         if args.command == "inbox":
             with settings.imap() as mailbox:
                 inbox = process_inbox(mailbox, crm, tracer)
             print(" ".join(f"{k}={v}" for k, v in sorted(inbox.counts.items())) or "no new mail")
             for line in inbox.unmatched:
                 print(f"needs a person: {line}")
-            return 0
+            for uid, error in inbox.errors.items():
+                print(f"could not process message {uid}: {error}", file=sys.stderr)
+            return 1 if inbox.errors else 0
         if args.command == "hubspot-sync":
             return asyncio.run(_hubspot(crm, tracer))
         if args.command == "suppress":
@@ -173,16 +178,15 @@ def _run(args: argparse.Namespace, crm: CRM, approvals: ApprovalStore, tracer: T
             raise SystemExit("set BRAVE_API_KEY to search, or pass --seeds")
         search = BraveSearch(key)
     fetcher = PoliteFetcher(user_agent)
-    research = LeadResearch(
-        LLMSettings.from_env().build(), fetcher, crm, approvals, search=search, tracer=tracer
-    )
+    llm = LLMSettings.from_env().build()
+    research = LeadResearch(llm, fetcher, crm, approvals, search=search, tracer=tracer)
     seeds = load_seeds(args.seeds) if args.seeds else []
 
     async def go() -> RunReport:
         try:
             return await research.run(campaign.icp, campaign.sender, seeds)
         finally:
-            await fetcher.aclose()
+            await close(fetcher, llm, search)
 
     report = asyncio.run(go())
     for scored in sorted(report.scored, key=lambda s: -s.score):

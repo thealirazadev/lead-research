@@ -3,7 +3,9 @@
 * ``/approvals`` is the review screen: reviewers sign in with HTTP Basic (``APPROVERS`` holds
   ``name:token`` pairs), see each draft exactly as it will be sent, and approve or reject it.
   The same decisions are available as JSON under ``/api/approvals`` with a bearer token.
-* ``GET /leads`` lists scored leads; it needs ``Authorization: Bearer <LEADS_API_TOKEN>``.
+* ``GET /leads`` lists scored leads, best first, paged with ``limit`` (max 500) and ``offset``; it
+  needs ``Authorization: Bearer <LEADS_API_TOKEN>``.
+* Requests are rate limited per client address, and failed sign-ins are throttled per address.
 * ``GET /healthz`` and ``GET /readyz`` need no token.
 
 Approving here does not send anything. ``lead-research send`` (run on a schedule) sends what is
@@ -16,18 +18,17 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Query
 
 from teamcore import ApprovalStore, RateLimiter, SQLRateLimiter, configure, ping, secret
 from teamcore.web import (
+    AuthThrottle,
     Reviewers,
+    api_caller,
     approvals_router,
-    bearer_auth,
-    client_key,
-    harden,
     health_router,
     rate_limit,
-    single_token,
+    service_app,
 )
 
 from .crm import CRM
@@ -43,21 +44,19 @@ def render_email(payload: Mapping[str, Any]) -> Iterable[tuple[str, str]]:
     yield "Body", str(payload.get("body", ""))
 
 
-async def _local() -> str:
-    return "local"
-
-
 def create_app(
     crm: CRM,
     approvals: ApprovalStore,
     reviewers: Reviewers,
     api_token: str | None,
     limiter: RateLimiter,
+    *,
+    throttle: AuthThrottle | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="lead-research", version="0.2.0")
-    harden(app)
+    app = service_app("lead-research", "0.3.0", closing=[crm.engine])
     app.include_router(health_router({"database": lambda: ping(crm.engine)}))
-    guard = [Depends(rate_limit(limiter, client_key))]
+    guard = [Depends(rate_limit(limiter))]
+    throttle = throttle or AuthThrottle()
     app.include_router(
         approvals_router(
             approvals,
@@ -65,13 +64,18 @@ def create_app(
             kinds=["outreach_email"],
             renderers={"outreach_email": render_email},
             title="Outreach approvals",
+            throttle=throttle,
         ),
         dependencies=guard,
     )
-    caller = bearer_auth(single_token(api_token)) if api_token else _local
+    caller = api_caller(api_token, throttle)
 
     @app.get("/leads", dependencies=guard)
-    async def leads(_: Annotated[str, Depends(caller)]) -> list[dict[str, Any]]:
+    def leads(  # a plain function: FastAPI runs it in the thread pool
+        _: Annotated[str, Depends(caller)],
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> list[dict[str, Any]]:
         return [
             {
                 "domain": lead["domain"],
@@ -81,7 +85,7 @@ def create_app(
                 "contact_email": lead["contact_email"],
                 "explanation": lead["profile"].get("explanation", ""),
             }
-            for lead in crm.leads()
+            for lead in crm.leads(limit, offset)
         ]
 
     return app
@@ -99,5 +103,10 @@ def app_from_env() -> FastAPI:
     shared = engine()
     limit = int(os.environ.get("LEADS_RATE_LIMIT", "120"))
     return create_app(
-        CRM(shared), ApprovalStore(shared), reviewers, token, SQLRateLimiter(shared, limit=limit)
+        CRM(shared),
+        ApprovalStore(shared),
+        reviewers,
+        token,
+        SQLRateLimiter(shared, limit=limit),
+        throttle=AuthThrottle(SQLRateLimiter(shared, limit=10, window=300)),
     )

@@ -300,6 +300,7 @@ def _quote(folder: str) -> str:
 class InboxReport:
     counts: dict[str, int] = field(default_factory=dict)
     unmatched: list[str] = field(default_factory=list)
+    errors: dict[str, str] = field(default_factory=dict)
 
     def add(self, result: Classified) -> None:
         self.counts[result.kind.value] = self.counts.get(result.kind.value, 0) + 1
@@ -308,14 +309,23 @@ class InboxReport:
 
 
 def process_inbox(mailbox: Mailbox, crm: CRM, tracer: Tracer | None = None) -> InboxReport:
+    """Classify and apply every unprocessed message. A message that can't be handled is left
+    unprocessed (so it is retried next run) and reported, and the rest of the inbox still goes.
+    Mailbox errors (the server refusing a command) still stop the run."""
     tracer = tracer or Tracer(service="lead-research")
     report = InboxReport()
     for uid, raw in mailbox.unprocessed():
         with tracer.span("inbound_email", uid=uid) as span:
-            result = classify(raw, crm)
+            try:
+                result = classify(raw, crm)
+                apply(result, crm)
+            except Exception as exc:  # one malformed message must not block the inbox
+                report.errors[uid] = f"{type(exc).__name__}: {exc}"
+                span.set(kind="error")
+                metrics_.event("inbound_email", kind="error")
+                continue
             span.set(kind=result.kind.value, domain=result.domain)
-            apply(result, crm)
             mailbox.mark_processed(uid)
-            metrics_.event("inbound_email", kind=result.kind.value)
-            report.add(result)
+        metrics_.event("inbound_email", kind=result.kind.value)
+        report.add(result)
     return report

@@ -4,21 +4,19 @@
 suppression list and the lead's status, keeps under the daily cap, then consumes the approval
 (atomically, bound to the exact message) before handing it to the transport. Consuming first
 means a crash mid-send can lose a message but can never send one twice; a lost message just
-needs a fresh approval.
+needs a fresh approval. A message the mail server refuses is reported and the rest still go.
 """
 
 from __future__ import annotations
 
-import smtplib
-import ssl
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, make_msgid
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
-from teamcore import ApprovalStatus, ApprovalStore, NotApproved, Tracer, metrics_
+from teamcore import ApprovalStatus, ApprovalStore, NotApproved, SMTPClient, Tracer, metrics_
 
 from .crm import CRM
 from .models import Email, LeadStatus, Sender
@@ -53,57 +51,15 @@ class OutboxDir:
         (self.path / f"{stamp}.eml").write_bytes(bytes(message))
 
 
-Security = Literal["starttls", "ssl", "none"]
-
-
-class SMTPTransport:
-    """Sends through an SMTP relay (your mail provider, SES, Postmark, Mailgun...).
-
-    ``starttls`` (port 587) and ``ssl`` (port 465) verify the server certificate. ``none`` is for
-    a relay on localhost or a test server only. A refused recipient raises, so the message is
-    not recorded as sent.
-    """
-
-    def __init__(
-        self,
-        host: str,
-        port: int = 587,
-        username: str | None = None,
-        password: str | None = None,
-        *,
-        security: Security = "starttls",
-        timeout: float = 30,
-        context: ssl.SSLContext | None = None,
-    ) -> None:
-        if security not in ("starttls", "ssl", "none"):
-            raise ValueError(f"unknown SMTP security {security!r}")
-        self.host, self.port, self.username, self.password = host, port, username, password
-        self.security, self.timeout = security, timeout
-        self.context = context or ssl.create_default_context()
-
-    def _connect(self) -> smtplib.SMTP:
-        if self.security == "ssl":
-            return smtplib.SMTP_SSL(
-                self.host, self.port, timeout=self.timeout, context=self.context
-            )
-        smtp = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
-        if self.security == "starttls":
-            smtp.starttls(context=self.context)
-        return smtp
-
-    def send(self, message: EmailMessage) -> None:
-        with self._connect() as smtp:
-            if self.username:
-                smtp.login(self.username, self.password or "")
-            refused = smtp.send_message(message)
-        if refused:
-            raise smtplib.SMTPRecipientsRefused(refused)
+# The SMTP client is shared with the other team services (``teamcore.mail``).
+SMTPTransport = SMTPClient
 
 
 @dataclass
 class SendReport:
     sent: list[str] = field(default_factory=list)
     held: dict[str, str] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
 
 
 def send_due(
@@ -150,7 +106,15 @@ def send_due(
                 report.held[request.id] = str(exc)
                 continue
             message = build_message(email, sender, now=now)
-            transport.send(message)
+            try:
+                transport.send(message)
+            except Exception as exc:  # one refused or failed message never stops the batch
+                report.failed[request.id] = (
+                    f"{type(exc).__name__}: {exc}. The approval was used; approve a fresh copy "
+                    "to retry."
+                )
+                metrics_.event("email_failed", step=str(email.sequence_step))
+                continue
             crm.record_sent(request.id, email, str(message["Message-ID"]))
             metrics_.event("email_sent", step=str(email.sequence_step))
         sent_today += 1

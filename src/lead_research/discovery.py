@@ -34,7 +34,12 @@ class BraveSearch:
 
     def __init__(self, api_key: str, client: httpx.AsyncClient | None = None) -> None:
         self._client = client or httpx.AsyncClient(timeout=15)
+        self._owns_client = client is None
         self._headers = {"X-Subscription-Token": api_key, "Accept": "application/json"}
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
 
     async def search(self, query: str, count: int = 10) -> list[SearchResult]:
         # Rate limits (429) and server errors are retried with backoff; a bad key fails at once.

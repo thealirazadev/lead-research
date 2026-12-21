@@ -100,6 +100,9 @@ def test_json_decisions_and_leads(stores: tuple[CRM, ApprovalStore]) -> None:
     assert leads[0]["domain"] == "northwind.test" and leads[0]["explanation"] == "fits"
     assert http.get("/readyz").json()["ready"] is True
     assert client(stores, api_token=None).get("/leads").status_code == 200
+    paged = http.get("/leads?limit=1&offset=1", headers={"Authorization": f"Bearer {API}"})
+    assert paged.status_code == 200 and paged.json() == []
+    assert http.get("/leads?limit=0", headers={"Authorization": f"Bearer {API}"}).status_code == 422
 
 
 def test_app_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import Column, Engine, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import RowMapping
 
-from .db import coerce_engine
+from .db import coerce_engine, create_tables
 
 
 class ApprovalStatus(StrEnum):
@@ -86,14 +86,14 @@ approvals = Table(
     Column("decided_by", String(200)),
     Column("note", Text),
     Column("consumed_at", String(40)),
-    Index("approvals_kind_status", "kind", "status"),
+    Index("approvals_kind_status", "kind", "status", "created_at"),
 )
 
 
 class ApprovalStore:
     def __init__(self, database: Engine | str | Path | None = None) -> None:
         self.engine, self._owned = coerce_engine(database)
-        metadata.create_all(self.engine)
+        create_tables(metadata, self.engine)
 
     def close(self) -> None:
         if self._owned:
@@ -138,7 +138,10 @@ class ApprovalStore:
         status: ApprovalStatus | None = None,
         *,
         unused: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[ApprovalRequest]:
+        """Oldest first. ``limit``/``offset`` page through long queues."""
         query = select(approvals).order_by(approvals.c.created_at, approvals.c.id)
         if kind is not None:
             query = query.where(approvals.c.kind == kind)
@@ -146,6 +149,10 @@ class ApprovalStore:
             query = query.where(approvals.c.status == status.value)
         if unused:
             query = query.where(approvals.c.consumed_at.is_(None))
+        if limit is not None:
+            query = query.limit(limit)
+        if offset:
+            query = query.offset(offset)
         with self.engine.connect() as conn:
             return [_row(r) for r in conn.execute(query).mappings()]
 
