@@ -670,5 +670,6 @@ async def test_one_bad_message_does_not_block_the_inbox() -> None:
         report = process_inbox(Box(), crm)
     finally:
         inbox.classify = original
+        crm.close()
     assert report.errors == {"1": "ValueError: cannot parse"}
     assert Box.marked == ["2"] and report.counts == {"unmatched": 1}

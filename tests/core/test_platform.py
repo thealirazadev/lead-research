@@ -350,7 +350,8 @@ def test_create_tables_tolerates_another_process(monkeypatch: pytest.MonkeyPatch
             raise OperationalError("CREATE", {}, Exception("table x already exists"))
 
     monkeypatch.setattr(MetaData, "create_all", flaky)
-    create_tables(MetaData(), make_engine("sqlite://"))
+    engine = make_engine("sqlite://")
+    create_tables(MetaData(), engine)
     assert len(calls) == 2
 
     def broken(self: MetaData, bind: object) -> None:
@@ -358,4 +359,16 @@ def test_create_tables_tolerates_another_process(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(MetaData, "create_all", broken)
     with pytest.raises(OperationalError):
-        create_tables(MetaData(), make_engine("sqlite://"))
+        create_tables(MetaData(), engine)
+    engine.dispose()
+
+
+def test_in_memory_database_is_safe_from_many_threads() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from teamcore import ApprovalStore
+
+    with ApprovalStore() as store:
+        with ThreadPoolExecutor(8) as pool:
+            ids = list(pool.map(lambda i: store.request("k", f"s{i}", {"i": i}).id, range(64)))
+        assert len(store.list_requests("k")) == 64 == len(set(ids))

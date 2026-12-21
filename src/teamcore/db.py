@@ -1,8 +1,8 @@
 """Database engines for the stores: SQLite for one host, Postgres for anything shared.
 
 ``DATABASE_URL`` picks the backend. ``postgresql://`` and ``postgres://`` URLs use psycopg 3.
-SQLite files get WAL, foreign keys and a busy timeout; ``sqlite://`` (no path) is an in-memory
-database shared by every connection, for tests.
+SQLite files get WAL, foreign keys and a busy timeout; ``sqlite://`` (no path) is a private
+throwaway database (a temporary file, removed with the engine), for tests and demos.
 
 ``create_tables`` is how every store creates its schema. On Postgres it holds an advisory lock
 while it runs, so several workers or replicas starting at once don't race to create the same
@@ -11,8 +11,11 @@ table (which otherwise fails one of them with a duplicate-type error).
 
 from __future__ import annotations
 
+import contextlib
 import os
+import tempfile
 import threading
+import weakref
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
@@ -21,7 +24,6 @@ from typing import Any
 from sqlalchemy import Engine, MetaData, create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import StaticPool
 
 from .secrets import secret
 
@@ -55,15 +57,30 @@ def local_database(file_var: str, default: str, env: Mapping[str, str] | None = 
     return str(path)
 
 
+def _scratch_engine() -> Engine:
+    """A private, throwaway SQLite database. A file (deleted when the engine is collected) rather
+    than ``:memory:``: an in-memory database lives in one connection, which two threads can't use
+    at once, and stores are called from worker threads."""
+    handle, name = tempfile.mkstemp(prefix="teamcore-", suffix=".db")
+    os.close(handle)
+    engine = make_engine(name)
+    weakref.finalize(engine, _remove, name)
+    return engine
+
+
+def _remove(name: str) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.unlink(name + suffix)
+
+
 def make_engine(url: str, *, pool_size: int = 5) -> Engine:
     url = normalise_url(url)
     parsed = make_url(url)
     if parsed.get_backend_name() == "sqlite":
         database = parsed.database or ""
         if database in ("", ":memory:"):
-            return create_engine(
-                "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-            )
+            return _scratch_engine()
         Path(database).parent.mkdir(parents=True, exist_ok=True)
         engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
 
