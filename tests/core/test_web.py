@@ -6,15 +6,18 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
-from teamcore import ApprovalStore, MemoryRateLimiter
+from teamcore import ApprovalStatus, ApprovalStore, MemoryRateLimiter
 from teamcore.web import (
+    AuthThrottle,
     Reviewers,
+    api_caller,
     approvals_router,
     bearer_auth,
     client_key,
     harden,
     health_router,
     rate_limit,
+    service_app,
     single_token,
 )
 
@@ -146,7 +149,7 @@ def test_health(app: tuple[TestClient, ApprovalStore]) -> None:
 def test_bearer_and_rate_limit() -> None:
     application = FastAPI()
     auth = bearer_auth(single_token("secret-token", "svc"))
-    limited = rate_limit(MemoryRateLimiter(rate=2, per=60), client_key)
+    limited = rate_limit(MemoryRateLimiter(rate=3, per=60), client_key)
 
     @application.get("/x", dependencies=[Depends(limited)])
     async def x(name: str = Depends(auth)) -> dict[str, str]:
@@ -160,3 +163,86 @@ def test_bearer_and_rate_limit() -> None:
     blocked = client.get("/x", headers=headers)
     assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) >= 1
     assert single_token(None)("anything") is None
+
+
+def test_wrong_guesses_share_one_bucket_and_get_throttled() -> None:
+    application = FastAPI()
+    auth = bearer_auth(single_token("secret-token"), AuthThrottle(MemoryRateLimiter(3, 300)))
+
+    @application.get("/x")
+    def x(name: str = Depends(auth)) -> dict[str, str]:
+        return {"name": name}
+
+    client = TestClient(application)
+    for guess in ("a", "b", "c"):
+        assert client.get("/x", headers={"Authorization": f"Bearer {guess}"}).status_code == 401
+    # Locked out now, even with the right token: guessing can't continue at speed.
+    blocked = client.get("/x", headers={"Authorization": "Bearer secret-token"})
+    assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) >= 1
+
+
+def test_reviewer_basic_auth_is_throttled(app: tuple[TestClient, ApprovalStore]) -> None:
+    client, _ = app
+    statuses = [client.get("/approvals", headers=basic("alice", "x" * 20)).status_code]
+    for _ in range(10):
+        statuses.append(client.get("/approvals", headers=basic("alice", "y" * 20)).status_code)
+    assert statuses[0] == 401 and statuses[-1] == 429
+    assert client.get("/approvals", headers=basic("alice", ALICE)).status_code == 429
+
+
+def test_api_list_pages(app: tuple[TestClient, ApprovalStore]) -> None:
+    client, store = app
+    for i in range(5):
+        store.request("email", f"s{i}", {"to": "a@b.c", "body": str(i)})
+    ids = [r.id for r in store.list_requests("email", ApprovalStatus.PENDING)]
+    headers = {"Authorization": f"Bearer {BOB}"}
+    first = client.get("/api/approvals?limit=2", headers=headers).json()
+    second = client.get("/api/approvals?limit=2&offset=2", headers=headers).json()
+    assert [r["id"] for r in first + second] == ids[:4]
+    assert client.get("/api/approvals?limit=0", headers=headers).status_code == 422
+    assert client.get("/api/approvals?limit=501", headers=headers).status_code == 422
+
+
+def test_index_caps_the_page() -> None:
+    store = ApprovalStore()
+    application = FastAPI()
+    application.include_router(
+        approvals_router(store, Reviewers({"alice": ALICE}), kinds=["email"], page_size=2)
+    )
+    for i in range(3):
+        store.request("email", f"s{i}", {"to": "a@b.c", "body": "x"})
+    page = TestClient(application).get("/approvals", headers=basic("alice", ALICE)).text
+    assert page.count("<tr><td>") == 2 and "oldest 2" in page
+    store.close()
+
+
+def test_service_app_closes_resources_and_sets_headers() -> None:
+    class Async:
+        def __init__(self, log: list[str]) -> None:
+            self.log = log
+
+        async def aclose(self) -> None:
+            self.log.append("async")
+
+    class Sync:
+        def __init__(self, log: list[str]) -> None:
+            self.log = log
+
+        def close(self) -> None:
+            self.log.append("sync")
+
+    log: list[str] = []
+    application = service_app("t", "1", closing=[Async(log), Sync(log), object()])
+
+    @application.get("/x", dependencies=[Depends(api_caller(None))])
+    def x() -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(application, base_url="https://testserver") as client:
+        response = client.get("/x")
+        assert response.json() == {"ok": True}
+        assert "base-uri 'none'" in response.headers["content-security-policy"]
+        assert response.headers["strict-transport-security"].startswith("max-age=")
+    assert log == ["async", "sync"]
+    with TestClient(application) as client:
+        assert "strict-transport-security" not in client.get("/x").headers

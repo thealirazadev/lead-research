@@ -58,13 +58,23 @@ class HubSpot:
         if self._owns_client:
             await self._client.aclose()
 
-    async def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        idempotent: bool | None = None,
+    ) -> Any:
+        """Creating calls (POST) are not retried once they may have reached HubSpot, so a
+        timeout can never create a second company, contact or note (``teamcore.http``)."""
         response = await request(
             self._client,
             method,
             self._base + path,
             service="hubspot",
             max_retries=self._retries,
+            idempotent=idempotent,
             headers=self._headers,
             json=body,
         )
@@ -78,7 +88,9 @@ class HubSpot:
             "properties": [prop],
             "limit": 1,
         }
-        found = await self._call("POST", f"/crm/v3/objects/{object_type}/search", body)
+        found = await self._call(
+            "POST", f"/crm/v3/objects/{object_type}/search", body, idempotent=True
+        )
         results = found.get("results") or []
         return str(results[0]["id"]) if results else None
 
@@ -109,6 +121,7 @@ class HubSpot:
             "PATCH",
             f"/crm/v3/objects/contacts/{contact_id}",
             {"properties": {"hs_lead_status": status}},
+            idempotent=True,  # setting a property to a value
         )
 
     async def add_note(
@@ -150,8 +163,7 @@ async def sync(hubspot: HubSpot, crm: CRM, tracer: Tracer | None = None) -> Sync
     """Push new leads, status changes and sent emails. One failure doesn't stop the rest."""
     tracer = tracer or Tracer(service="lead-research")
     report = SyncReport()
-    pending = crm.hubspot_pending()
-    for lead in pending["new"]:
+    for lead in crm.hubspot_new():
         with tracer.span("hubspot_lead", domain=lead["domain"]):
             try:
                 company = await hubspot.upsert_company(lead["name"], lead["domain"])
@@ -163,7 +175,7 @@ async def sync(hubspot: HubSpot, crm: CRM, tracer: Tracer | None = None) -> Sync
                 report.companies += 1
             except IntegrationError as exc:
                 report.errors.append(f"{lead['domain']}: {exc}")
-    for lead in crm.hubspot_pending()["changed"]:
+    for lead in crm.hubspot_changed():
         status = LEAD_STATUS.get(LeadStatus(lead["status"]))
         if status is None:
             continue
@@ -173,7 +185,7 @@ async def sync(hubspot: HubSpot, crm: CRM, tracer: Tracer | None = None) -> Sync
             report.statuses += 1
         except IntegrationError as exc:
             report.errors.append(f"{lead['domain']}: {exc}")
-    for email in crm.hubspot_pending()["emails"]:
+    for email in crm.hubspot_emails():
         try:
             note = await hubspot.add_note(
                 _email_note(email),

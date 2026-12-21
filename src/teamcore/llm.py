@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import random
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel
+
+from . import http
 
 Message = dict[str, str]
 
@@ -55,8 +56,9 @@ def _count(value: Any) -> int:
 class OpenAICompatible:
     """Chat completions over HTTP: OpenAI, llm-gateway, vLLM, Ollama, or anything that speaks it.
 
-    Rate limits, server errors and timeouts are retried with exponential backoff and jitter,
-    honouring ``Retry-After``. Client errors (bad key, bad request) fail at once.
+    Retries follow ``teamcore.http``: rate limits, server errors and timeouts are retried with
+    backoff and jitter, honouring ``Retry-After``; client errors (bad key, bad request) fail
+    at once.
     """
 
     RETRY_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
@@ -105,39 +107,25 @@ class OpenAICompatible:
             }
         return body
 
-    def _delay(self, attempt: int, response: httpx.Response | None) -> float:
-        if response is not None:
-            retry_after = response.headers.get("retry-after", "")
-            try:
-                return min(float(retry_after), 60.0)
-            except ValueError:
-                pass
-        return float(self.backoff * (2**attempt) * (0.5 + random.random()))  # noqa: S311
-
     async def complete(
         self, messages: Sequence[Message], *, agent: str, schema: Mapping[str, Any] | None = None
     ) -> Completion:
-        body = self._body(messages, schema)
-        url = f"{self.base_url}/chat/completions"
-        last_error = "no attempt made"
-        for attempt in range(self.max_retries + 1):
-            response: httpx.Response | None = None
-            try:
-                async with self._slots:  # cap in-flight calls per process
-                    response = await self._client.post(url, json=body)
-            except httpx.TimeoutException as exc:
-                last_error = f"timeout: {exc}"
-            except httpx.TransportError as exc:
-                last_error = f"transport error: {exc}"
-            else:
-                if response.status_code < 400:
-                    return self._parse(response)
-                last_error = f"HTTP {response.status_code}: {response.text[:300]}"
-                if response.status_code not in self.RETRY_STATUSES:
-                    raise LLMError(f"{agent}: {last_error}")
-            if attempt < self.max_retries:
-                await asyncio.sleep(self._delay(attempt, response))
-        raise LLMError(f"{agent}: gave up after {self.max_retries + 1} attempts ({last_error})")
+        try:
+            response = await http.request(
+                self._client,
+                "POST",
+                f"{self.base_url}/chat/completions",
+                service=agent,
+                max_retries=self.max_retries,
+                backoff=self.backoff,
+                idempotent=True,  # a repeated completion costs tokens but changes nothing
+                retry_statuses=self.RETRY_STATUSES,
+                slot=self._slots,  # cap in-flight calls per process
+                json=self._body(messages, schema),
+            )
+        except http.IntegrationError as exc:
+            raise LLMError(str(exc)) from exc
+        return self._parse(response)
 
     def _parse(self, response: httpx.Response) -> Completion:
         try:

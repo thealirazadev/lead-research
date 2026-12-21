@@ -5,13 +5,25 @@ import pytest
 import respx
 
 from lead_research.discovery import BraveSearch, SearchResult, StaticSearch, load_seeds
-from lead_research.web import FetchRefused, Page, PoliteFetcher, StaticFetcher, _public_host
+from lead_research.web import (
+    FetchRefused,
+    HostRefused,
+    Page,
+    PoliteFetcher,
+    StaticFetcher,
+    public_address,
+)
 
 UA = "TestBot/1.0 (+https://example.dev/bot)"
 
 
+async def unpinned(host: str) -> str | None:
+    """Allow every host and connect by name, so respx can match the URLs."""
+    return None
+
+
 def fetcher(**kwargs: object) -> PoliteFetcher:
-    return PoliteFetcher(UA, min_interval=0, host_check=lambda host: True, **kwargs)  # type: ignore[arg-type]
+    return PoliteFetcher(UA, min_interval=0, resolver=unpinned, **kwargs)  # type: ignore[arg-type]
 
 
 def html(body: str) -> httpx.Response:
@@ -76,8 +88,13 @@ async def test_redirects_are_rechecked() -> None:
     assert "landed" in (await f.fetch("https://a.test/")).text
     with pytest.raises(FetchRefused, match="redirects"):
         await f.fetch("https://a.test/loop")
-    hosts = {"a.test": True, "internal.test": False}
-    f2 = PoliteFetcher(UA, min_interval=0, host_check=lambda h: hosts[h])
+
+    async def only_public(host: str) -> str | None:
+        if host == "internal.test":
+            raise HostRefused(f"{host} is not a public host")
+        return None
+
+    f2 = PoliteFetcher(UA, min_interval=0, resolver=only_public)
     respx.get("https://a.test/away").mock(
         return_value=httpx.Response(302, headers={"location": "http://internal.test/admin"})
     )
@@ -111,7 +128,7 @@ async def test_refusals() -> None:
 async def test_rate_limit_waits_between_requests() -> None:
     respx.get("https://a.test/robots.txt").mock(return_value=httpx.Response(404))
     respx.get(url__regex=r"https://a.test/p\d").mock(return_value=html("p"))
-    f = PoliteFetcher(UA, min_interval=0.05, host_check=lambda h: True)
+    f = PoliteFetcher(UA, min_interval=0.05, resolver=unpinned)
     import time
 
     start = time.monotonic()
@@ -120,11 +137,38 @@ async def test_rate_limit_waits_between_requests() -> None:
     assert time.monotonic() - start >= 0.1  # robots + two pages, 0.05s apart
 
 
-def test_public_host_check() -> None:
-    assert not _public_host("localhost")
-    assert not _public_host("127.0.0.1")
-    assert not _public_host("10.0.0.5")
-    assert not _public_host("no-such-host.invalid")
+@pytest.mark.parametrize(
+    "host", ["localhost", "127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "no-such-host.invalid"]
+)
+async def test_public_address_refuses_private_hosts(host: str) -> None:
+    with pytest.raises(FetchRefused):
+        await public_address(host)
+
+
+async def test_public_address_returns_the_checked_address() -> None:
+    assert await public_address("8.8.8.8") == "8.8.8.8"
+
+
+@respx.mock
+async def test_connection_is_pinned_to_the_checked_address() -> None:
+    """DNS rebinding: the request goes to the address that was checked, not a fresh lookup."""
+    robots = respx.get("https://203.0.113.7/robots.txt").mock(return_value=httpx.Response(404))
+    page = respx.get("https://203.0.113.7/about").mock(return_value=html("about"))
+    v6 = respx.get("http://[2001:db8::1]:8080/").mock(return_value=html("six"))
+
+    async def checked(host: str) -> str | None:
+        return {"shop.test": "203.0.113.7", "six.test": "2001:db8::1"}[host]
+
+    f = PoliteFetcher(UA, min_interval=0, resolver=checked)
+    fetched = await f.fetch("https://shop.test/about")
+    assert fetched.url == "https://shop.test/about" and "about" in fetched.text
+    sent = page.calls[0].request
+    assert sent.headers["host"] == "shop.test" and robots.called
+    assert sent.extensions["sni_hostname"] == "shop.test"
+    respx.get("http://[2001:db8::1]:8080/robots.txt").mock(return_value=httpx.Response(404))
+    await f.fetch("http://six.test:8080/")
+    assert v6.calls[0].request.headers["host"] == "six.test:8080"
+    assert "sni_hostname" not in v6.calls[0].request.extensions
 
 
 async def test_static_fetcher() -> None:

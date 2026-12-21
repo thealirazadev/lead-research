@@ -1,19 +1,29 @@
 """Database engines for the stores: SQLite for one host, Postgres for anything shared.
 
 ``DATABASE_URL`` picks the backend. ``postgresql://`` and ``postgres://`` URLs use psycopg 3.
-SQLite files get WAL, foreign keys and a busy timeout; ``sqlite://`` (no path) is an in-memory
-database shared by every connection, for tests.
+SQLite files get WAL, foreign keys and a busy timeout; ``sqlite://`` (no path) is a private
+throwaway database (a temporary file, removed with the engine), for tests and demos.
+
+``create_tables`` is how every store creates its schema. On Postgres it holds an advisory lock
+while it runs, so several workers or replicas starting at once don't race to create the same
+table (which otherwise fails one of them with a duplicate-type error).
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import tempfile
+import threading
+import weakref
+import zlib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Engine, MetaData, create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.exc import OperationalError
 
 from .secrets import secret
 
@@ -31,9 +41,37 @@ def normalise_url(url: str) -> str:
     return url
 
 
-def database_url(default: str) -> str:
+def database_url(default: str, env: Mapping[str, str] | None = None) -> str:
     """``DATABASE_URL`` (or ``DATABASE_URL_FILE``), else ``default``."""
-    return normalise_url(secret("DATABASE_URL") or default)
+    return normalise_url(secret("DATABASE_URL", env) or default)
+
+
+def local_database(file_var: str, default: str, env: Mapping[str, str] | None = None) -> str:
+    """``DATABASE_URL`` when set (Postgres in production), else a SQLite file named by
+    ``file_var`` (default ``default``), with its folder created."""
+    env = os.environ if env is None else env
+    if url := secret("DATABASE_URL", env):
+        return url
+    path = Path(env.get(file_var) or default)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def _scratch_engine() -> Engine:
+    """A private, throwaway SQLite database. A file (deleted when the engine is collected) rather
+    than ``:memory:``: an in-memory database lives in one connection, which two threads can't use
+    at once, and stores are called from worker threads."""
+    handle, name = tempfile.mkstemp(prefix="teamcore-", suffix=".db")
+    os.close(handle)
+    engine = make_engine(name)
+    weakref.finalize(engine, _remove, name)
+    return engine
+
+
+def _remove(name: str) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.unlink(name + suffix)
 
 
 def make_engine(url: str, *, pool_size: int = 5) -> Engine:
@@ -42,9 +80,7 @@ def make_engine(url: str, *, pool_size: int = 5) -> Engine:
     if parsed.get_backend_name() == "sqlite":
         database = parsed.database or ""
         if database in ("", ":memory:"):
-            return create_engine(
-                "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-            )
+            return _scratch_engine()
         Path(database).parent.mkdir(parents=True, exist_ok=True)
         engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
 
@@ -75,6 +111,27 @@ def coerce_engine(
     return make_engine(str(target) if target is not None else default), True
 
 
+_create_lock = threading.Lock()
+
+
+def create_tables(metadata: MetaData, engine: Engine) -> None:
+    """``metadata.create_all``, serialised across processes on Postgres. On SQLite, threads are
+    serialised and a table another process created in the meantime is not an error."""
+    if engine.dialect.name != "postgresql":
+        with _create_lock:
+            try:
+                metadata.create_all(engine)
+            except OperationalError as exc:
+                if "already exists" not in str(exc):
+                    raise
+                metadata.create_all(engine)
+        return
+    key = zlib.crc32(",".join(sorted(metadata.tables)).encode())
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+        metadata.create_all(conn)
+
+
 def is_postgres(engine: Engine) -> bool:
     return engine.dialect.name == "postgresql"
 
@@ -88,6 +145,6 @@ def ping(engine: Engine) -> bool:
         return False
 
 
-def env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "")
+def env_int(name: str, default: int, env: Mapping[str, str] | None = None) -> int:
+    raw = (os.environ if env is None else env).get(name, "")
     return int(raw) if raw.strip() else default

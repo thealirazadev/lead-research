@@ -600,6 +600,23 @@ async def test_hubspot_status_and_note_failures_do_not_stop_the_sync() -> None:
     crm.close()
 
 
+@respx.mock
+async def test_hubspot_never_creates_twice_after_a_timeout() -> None:
+    """A create that timed out may already exist in HubSpot, so it is not sent again."""
+    crm = CRM()
+    sent_lead(crm)
+    respx.post(f"{HS}/crm/v3/objects/companies/search").mock(
+        side_effect=[httpx.ReadTimeout("slow"), httpx.Response(200, json={"results": []})]
+    )
+    create = respx.post(f"{HS}/crm/v3/objects/companies").mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    async with httpx.AsyncClient() as client:
+        report = await sync(HubSpot("t", client=client), crm)
+    assert create.call_count == 1 and "may have been applied" in report.errors[0]
+    crm.close()
+
+
 def test_hubspot_needs_a_token() -> None:
     with pytest.raises(ValueError):
         HubSpot("")
@@ -622,3 +639,37 @@ async def test_brave_retries_rate_limits_then_fails_fast_on_bad_key() -> None:
     with pytest.raises(IntegrationError, match="401"):
         await search.search("q")
     assert route.call_count == 3
+
+
+async def test_one_bad_message_does_not_block_the_inbox() -> None:
+    from lead_research.crm import CRM
+    from lead_research.inbox import process_inbox
+
+    class Box:
+        marked: list[str] = []
+
+        def unprocessed(self):  # type: ignore[no-untyped-def]
+            yield "1", b"not an email at all \xff\xfe"
+            yield "2", b"From: someone@x.test\r\nSubject: hello\r\n\r\nhi"
+
+        def mark_processed(self, uid: str) -> None:
+            self.marked.append(uid)
+
+    crm = CRM()
+
+    def broken(raw: bytes, crm: CRM) -> object:
+        if b"not an email" in raw:
+            raise ValueError("cannot parse")
+        return original(raw, crm)
+
+    import lead_research.inbox as inbox
+
+    original = inbox.classify
+    inbox.classify = broken  # type: ignore[assignment]
+    try:
+        report = process_inbox(Box(), crm)
+    finally:
+        inbox.classify = original
+        crm.close()
+    assert report.errors == {"1": "ValueError: cannot parse"}
+    assert Box.marked == ["2"] and report.counts == {"unmatched": 1}

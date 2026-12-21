@@ -147,6 +147,6 @@ def as_prompt(**sections: Any) -> str:
         text = value.model_dump_json(indent=2) if isinstance(value, BaseModel) else value
         if not isinstance(text, str):
             text = json.dumps(text, indent=2, default=str)
-        text = text.replace(f"</{name}>", f"<\\/{name}>")
+        text = re.sub(rf"<(\s*/\s*{re.escape(name)}\s*)>", r"&lt;\1>", text, flags=re.IGNORECASE)
         parts.append(f"<{name}>\n{text}\n</{name}>")
     return "\n\n".join(parts)

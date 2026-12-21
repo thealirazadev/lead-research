@@ -311,3 +311,62 @@ def test_cli_run(
     out = capsys.readouterr().out
     assert "QUALIFIED" in out and "skipped m.test" in out and "1 drafts" in out
     assert seen["search"] is not None and len(seen["seeds"]) == 1  # type: ignore[arg-type]
+
+
+def test_a_failed_send_is_reported_and_the_batch_goes_on(stores, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    import smtplib
+
+    crm, approvals = stores
+    first, _ = _queue(approvals, crm)
+    other = approvals.request(
+        "outreach_email",
+        "other",
+        Email(to="hi@other.test", subject="s", body="b", lead_domain="other.test"),
+    ).id
+    for request_id in (first, other):
+        approvals.decide(request_id, approved=True, by="ar")
+
+    class Flaky:
+        sent: list[str] = []
+
+        def send(self, message) -> None:  # type: ignore[no-untyped-def]
+            if message["To"] == "hello@northwind.test":
+                raise smtplib.SMTPRecipientsRefused({"hello@northwind.test": (550, b"no")})
+            self.sent.append(str(message["To"]))
+
+    report = send_due(approvals, crm, Flaky(), SENDER, now=datetime.now(UTC))
+    assert report.sent == [other] and Flaky.sent == ["hi@other.test"]
+    assert "approve a fresh copy" in report.failed[first]
+    assert approvals.get(first).consumed_at is not None  # never sent twice
+
+
+async def test_one_unreachable_site_does_not_stop_the_run(stores) -> None:  # type: ignore[no-untyped-def]
+    import httpx
+
+    from lead_research.models import Candidate
+
+    crm, approvals = stores
+    data = case("qualified-with-draft")["input"]
+
+    class Mixed(StaticFetcher):
+        async def fetch(self, url: str):  # type: ignore[no-untyped-def]
+            if "down.test" in url:
+                raise httpx.ConnectError("connection refused")
+            return await super().fetch(url)
+
+    research = LeadResearch(
+        ScriptedLLM({k: list(v) for k, v in data["mock"].items()}),
+        Mixed(data["pages"]),
+        crm,
+        approvals,
+        concurrency=2,
+    )
+    seeds = [Candidate(name="Down", domain="down.test", found_at="seed"), *research_seeds(data)]
+    report = await research.run(ICP_, SENDER, seeds)
+    assert report.skipped["down.test"].startswith("site unavailable: ConnectError")
+    assert report.profiled == ["northwind.test"] and report.approvals
+    again = await research.run(ICP_, SENDER, research_seeds(data))
+    assert again.skipped["northwind.test"] == "already in CRM"
+    with pytest.raises(ValueError):
+        LeadResearch(ScriptedLLM({}), StaticFetcher({}), crm, approvals, concurrency=0)
+    assert crm.known_domains([]) == set()

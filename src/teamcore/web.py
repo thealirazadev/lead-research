@@ -8,6 +8,14 @@ records a named person's decision. Reviewers are configured in ``APPROVERS`` (or
 from the reviewer's secret and the request id, and cross-origin posts are refused, so another site
 cannot make a logged-in reviewer's browser approve something.
 
+Failed sign-ins are counted per client address (``AuthThrottle``): past the limit, that address
+gets 429 even with a correct token, so tokens can't be guessed at speed. Rate limits are per client
+address too. Behind a reverse proxy, start uvicorn with ``--forwarded-allow-ips`` set to the
+proxy's address so the real client address is used.
+
+Store and limiter calls are synchronous (SQLAlchemy), so every route and dependency that makes
+them runs in the worker thread pool, never on the event loop.
+
 (No ``from __future__ import annotations`` here: FastAPI resolves the dependencies declared on
 the nested route functions at runtime.)
 """
@@ -16,18 +24,33 @@ import hashlib
 import hmac
 import html
 import json
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, FastAPI, Form, Header, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from .approvals import AlreadyDecided, ApprovalRequest, ApprovalStatus, ApprovalStore, NotApproved
-from .ratelimit import RateLimiter
+from .lifecycle import close
+from .ratelimit import MemoryRateLimiter, RateLimiter
 from .secrets import secret
 from .telemetry import metrics_
+
+MAX_PAGE = 500
 
 
 class Reviewers:
@@ -69,13 +92,48 @@ class Reviewers:
         return hmac.new(key, f"{request_id}:{name}".encode(), hashlib.sha256).hexdigest()
 
 
-def bearer_auth(tokens: Callable[[str], str | None]) -> Callable[..., Awaitable[str]]:
-    """Dependency that returns the caller's name for a valid bearer token, else 401."""
+def client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
-    async def dependency(authorization: Annotated[str | None, Header()] = None) -> str:
+
+def client_key(request: Request) -> str:
+    """Rate-limit key: the client's address. Never derived from the credential, or each wrong
+    guess would get a fresh bucket."""
+    return "ip:" + client_address(request)
+
+
+class AuthThrottle:
+    """Counts failed sign-ins per client address and refuses that address once it has failed
+    ``limiter``'s limit, whatever it sends next. Share one across routes so every failure counts."""
+
+    def __init__(self, limiter: RateLimiter | None = None) -> None:
+        self.limiter = limiter or MemoryRateLimiter(rate=10, per=300)
+
+    def check(self, request: Request) -> None:
+        decision = self.limiter.peek("authfail:" + client_address(request))
+        if not decision.allowed:
+            metrics_.event("auth_throttled", route=request.url.path)
+            raise HTTPException(
+                429, "too many failed sign-ins", headers={"Retry-After": str(decision.retry_after)}
+            )
+
+    def failed(self, request: Request) -> None:
+        self.limiter.hit("authfail:" + client_address(request))
+        metrics_.event("auth_failed", route=request.url.path)
+
+
+def bearer_auth(
+    tokens: Callable[[str], str | None], throttle: AuthThrottle | None = None
+) -> Callable[..., str]:
+    """Dependency that returns the caller's name for a valid bearer token, else 401."""
+    guard = throttle or AuthThrottle()
+
+    def dependency(request: Request, authorization: Annotated[str | None, Header()] = None) -> str:
+        guard.check(request)
         scheme, _, token = (authorization or "").partition(" ")
         name = tokens(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
         if name is None:
+            guard.failed(request)
             raise HTTPException(
                 401, "missing or invalid bearer token", headers={"WWW-Authenticate": "Bearer"}
             )
@@ -93,11 +151,20 @@ def single_token(expected: str | None, name: str = "client") -> Callable[[str], 
     return lookup
 
 
+def _local() -> str:
+    return "local"
+
+
+def api_caller(token: str | None, throttle: AuthThrottle | None = None) -> Callable[..., str]:
+    """Bearer auth with ``token``; with no token (local testing only) every caller is "local"."""
+    return bearer_auth(single_token(token), throttle) if token else _local
+
+
 def rate_limit(
-    limiter: RateLimiter, key: Callable[[Request], str]
+    limiter: RateLimiter, key: Callable[[Request], str] = client_key
 ) -> Callable[..., Awaitable[None]]:
     async def dependency(request: Request, response: Response) -> None:
-        decision = limiter.hit(key(request))
+        decision = await run_in_threadpool(limiter.hit, key(request))
         if not decision.allowed:
             metrics_.event("rate_limited", route=request.url.path)
             raise HTTPException(
@@ -108,11 +175,19 @@ def rate_limit(
     return dependency
 
 
-def client_key(request: Request) -> str:
-    auth = request.headers.get("authorization", "")
-    if auth:  # one bucket per credential, not per address behind a proxy
-        return "auth:" + hashlib.sha256(auth.encode()).hexdigest()[:24]
-    return "ip:" + (request.client.host if request.client else "unknown")
+def service_app(title: str, version: str, *, closing: Iterable[Any] = ()) -> FastAPI:
+    """A hardened FastAPI app that closes ``closing`` (HTTP clients, stores, engines) on
+    shutdown, in order."""
+    resources = list(closing)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        await close(*resources)
+
+    app = FastAPI(title=title, version=version, lifespan=lifespan)
+    harden(app)
+    return app
 
 
 def harden(app: FastAPI) -> None:
@@ -126,8 +201,10 @@ def harden(app: FastAPI) -> None:
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
-            "frame-ancestors 'none'",
+            "frame-ancestors 'none'; base-uri 'none'",
         )
+        if request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Cache-Control", "no-store")
@@ -142,8 +219,8 @@ def health_router(checks: Mapping[str, Callable[[], bool]]) -> APIRouter:
         return {"status": "ok"}
 
     @router.get("/readyz", include_in_schema=False)
-    async def readyz() -> JSONResponse:
-        results = {name: check() for name, check in checks.items()}
+    def readyz() -> JSONResponse:  # checks touch the database: run in the thread pool
+        results = {name: bool(check()) for name, check in checks.items()}
         return JSONResponse(
             {"ready": all(results.values()), "checks": results},
             status_code=200 if all(results.values()) else 503,
@@ -187,18 +264,34 @@ def approvals_router(
     kinds: Iterable[str],
     renderers: Mapping[str, Renderer] | None = None,
     title: str = "Approvals",
+    throttle: AuthThrottle | None = None,
+    page_size: int = 200,
 ) -> APIRouter:
+    """The review screen and JSON API. Routes are plain functions on purpose: FastAPI runs them
+    in its thread pool, so store calls never block the event loop."""
     kinds = tuple(kinds)
     renderers = dict(renderers or {})
     basic = HTTPBasic(realm=title)
     router = APIRouter()
+    guard = throttle or AuthThrottle()
 
-    def reviewer(credentials: Annotated[HTTPBasicCredentials, Depends(basic)]) -> str:
+    def reviewer(
+        request: Request, credentials: Annotated[HTTPBasicCredentials, Depends(basic)]
+    ) -> str:
+        guard.check(request)
         if not reviewers.check(credentials.username, credentials.password):
+            guard.failed(request)
             raise HTTPException(401, "unknown reviewer", headers={"WWW-Authenticate": "Basic"})
         return credentials.username
 
-    api_reviewer = bearer_auth(reviewers.by_token)
+    api_reviewer = bearer_auth(reviewers.by_token, guard)
+
+    def pending(limit: int, offset: int = 0) -> list[ApprovalRequest]:
+        found: list[ApprovalRequest] = []
+        for kind in kinds:
+            found += store.list_requests(kind, ApprovalStatus.PENDING, limit=limit + offset)
+        found.sort(key=lambda r: (r.created_at, r.id))
+        return found[offset : offset + limit]
 
     def load(request_id: str) -> ApprovalRequest:
         try:
@@ -222,15 +315,19 @@ def approvals_router(
         return decided
 
     @router.get("/approvals", response_class=HTMLResponse)
-    async def index(name: Annotated[str, Depends(reviewer)]) -> HTMLResponse:
-        rows = []
-        for kind in kinds:
-            for r in store.list_requests(kind, ApprovalStatus.PENDING):
-                rows.append(
-                    f"<tr><td><a href='/approvals/{r.id}'>{html.escape(r.subject)}</a></td>"
-                    f"<td>{html.escape(r.kind)}</td>"
-                    f"<td class='muted'>{html.escape(r.created_at[:16])}</td></tr>"
-                )
+    def index(name: Annotated[str, Depends(reviewer)]) -> HTMLResponse:
+        waiting = pending(page_size + 1)
+        rows = [
+            f"<tr><td><a href='/approvals/{r.id}'>{html.escape(r.subject)}</a></td>"
+            f"<td>{html.escape(r.kind)}</td>"
+            f"<td class='muted'>{html.escape(r.created_at[:16])}</td></tr>"
+            for r in waiting[:page_size]
+        ]
+        more = (
+            f"<p class='muted'>Showing the oldest {page_size}; decide these to see the rest.</p>"
+            if len(waiting) > page_size
+            else ""
+        )
         table = (
             (
                 "<table><tr><th>Request</th><th>Kind</th><th>Created</th></tr>"
@@ -243,11 +340,11 @@ def approvals_router(
         return _page(
             title,
             f"<h1>{html.escape(title)}</h1><p class='muted'>Signed in as "
-            f"{html.escape(name)}</p>{table}",
+            f"{html.escape(name)}</p>{table}{more}",
         )
 
     @router.get("/approvals/{request_id}", response_class=HTMLResponse)
-    async def detail(request_id: str, name: Annotated[str, Depends(reviewer)]) -> HTMLResponse:
+    def detail(request_id: str, name: Annotated[str, Depends(reviewer)]) -> HTMLResponse:
         found = load(request_id)
         render = renderers.get(found.kind, _default_render)
         sections = "".join(
@@ -277,7 +374,7 @@ def approvals_router(
         return _page(found.subject, body)
 
     @router.post("/approvals/{request_id}/decision")
-    async def decide_form(
+    def decide_form(
         request: Request,
         request_id: str,
         name: Annotated[str, Depends(reviewer)],
@@ -296,9 +393,16 @@ def approvals_router(
         return RedirectResponse("/approvals", status_code=303)
 
     @router.get("/api/approvals")
-    async def api_list(
-        name: Annotated[str, Depends(api_reviewer)], status: ApprovalStatus = ApprovalStatus.PENDING
+    def api_list(
+        name: Annotated[str, Depends(api_reviewer)],
+        status: ApprovalStatus = ApprovalStatus.PENDING,
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
     ) -> list[dict[str, Any]]:
+        found: list[ApprovalRequest] = []
+        for kind in kinds:
+            found += store.list_requests(kind, status, limit=limit + offset)
+        found.sort(key=lambda r: (r.created_at, r.id))
         return [
             {
                 "id": r.id,
@@ -308,12 +412,11 @@ def approvals_router(
                 "status": r.status.value,
                 "created_at": r.created_at,
             }
-            for kind in kinds
-            for r in store.list_requests(kind, status)
+            for r in found[offset : offset + limit]
         ]
 
     @router.post("/api/approvals/{request_id}/decision")
-    async def api_decide(
+    def api_decide(
         request_id: str, body: Decision, name: Annotated[str, Depends(api_reviewer)]
     ) -> dict[str, Any]:
         decided = record(load(request_id), body.approved, name, body.note)

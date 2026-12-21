@@ -243,3 +243,132 @@ def test_configure_with_otlp_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     meter_provider = metrics.get_meter_provider()
     meter_provider.shutdown(timeout_millis=1000)  # type: ignore[attr-defined]
     metrics_.reset()
+
+
+@respx.mock
+async def test_posts_are_not_retried_once_they_may_have_applied() -> None:
+    created = respx.post("https://api.test/notes").mock(
+        side_effect=[httpx.ReadTimeout("slow"), httpx.Response(201, json={"id": 1})]
+    )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(IntegrationError, match="may have been applied"):
+            await team_http.request(
+                client, "POST", "https://api.test/notes", service="t", backoff=0
+            )
+        assert created.call_count == 1
+        server = respx.post("https://api.test/five").mock(return_value=httpx.Response(502))
+        with pytest.raises(IntegrationError, match="may have been applied") as info:
+            await team_http.request(client, "POST", "https://api.test/five", service="t", backoff=0)
+        assert server.call_count == 1 and info.value.status == 502
+
+
+@respx.mock
+async def test_posts_retry_when_nothing_happened_or_when_idempotent() -> None:
+    refused = respx.post("https://api.test/a").mock(
+        side_effect=[
+            httpx.ConnectError("refused"),
+            httpx.Response(429, headers={"retry-after": "0"}),
+            httpx.Response(201, json={"id": 1}),
+        ]
+    )
+    search = respx.post("https://api.test/search").mock(
+        side_effect=[httpx.ReadTimeout("slow"), httpx.Response(200, json={"results": []})]
+    )
+    async with httpx.AsyncClient() as client:
+        await team_http.request(client, "POST", "https://api.test/a", service="t", backoff=0)
+        await team_http.request(
+            client, "POST", "https://api.test/search", service="t", backoff=0, idempotent=True
+        )
+        with pytest.raises(ValueError):
+            await team_http.request(client, "GET", "https://x", service="t", max_retries=-1)
+    assert refused.call_count == 3 and search.call_count == 2
+
+
+def test_backoff_delay() -> None:
+    assert team_http.backoff_delay(0, 0, httpx.Response(429, headers={"retry-after": "500"})) == 60
+    assert team_http.backoff_delay(0, 0, httpx.Response(429, headers={"retry-after": "-3"})) == 0
+    assert 0.5 <= team_http.backoff_delay(1, 0.5, httpx.Response(503)) <= 1.5
+
+
+def test_memory_limiter_is_bounded_and_peek_does_not_count() -> None:
+    limiter = MemoryRateLimiter(rate=1, per=60, max_keys=3)
+    assert limiter.peek("a").allowed and limiter.peek("a").allowed
+    assert limiter.hit("a").allowed and not limiter.peek("a").allowed
+    for key in "bcde":
+        limiter.hit(key)
+    assert len(limiter._buckets) == 3 and "a" not in limiter._buckets
+    with pytest.raises(ValueError):
+        MemoryRateLimiter(rate=0)
+
+
+def test_sql_limiter_peek(engine: Engine) -> None:
+    limiter = SQLRateLimiter(engine, limit=1, window=60)
+    now = 1_000_000.0
+    assert limiter.peek("k", now).allowed
+    assert limiter.hit("k", now).allowed
+    assert not limiter.peek("k", now).allowed
+    limiter.hit("k", now + 700)  # a sweep drops the old window
+    assert limiter.peek("k", now).allowed
+
+
+def test_create_tables_from_many_threads(engine: Engine) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import Column, Integer, MetaData, Table, inspect
+
+    from teamcore import create_tables
+
+    metadata = MetaData()
+    Table("race_check", metadata, Column("id", Integer, primary_key=True))
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: create_tables(metadata, engine), range(8)))
+    assert "race_check" in inspect(engine).get_table_names()
+
+
+def test_local_database(tmp_path: Path) -> None:
+    from teamcore import local_database
+
+    path = tmp_path / "sub" / "x.db"
+    assert local_database("X_DB", "unused.db", {"X_DB": str(path)}) == str(path)
+    assert path.parent.is_dir()
+    assert local_database("X_DB", "y.db", {"DATABASE_URL": "postgresql://h/db"}) == (
+        "postgresql://h/db"
+    )
+
+
+def test_create_tables_tolerates_another_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import MetaData
+    from sqlalchemy.exc import OperationalError
+
+    from teamcore import create_tables
+
+    calls: list[int] = []
+
+    def flaky(self: MetaData, bind: object) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OperationalError("CREATE", {}, Exception("table x already exists"))
+
+    monkeypatch.setattr(MetaData, "create_all", flaky)
+    engine = make_engine("sqlite://")
+    create_tables(MetaData(), engine)
+    assert len(calls) == 2
+
+    def broken(self: MetaData, bind: object) -> None:
+        raise OperationalError("CREATE", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(MetaData, "create_all", broken)
+    with pytest.raises(OperationalError):
+        create_tables(MetaData(), engine)
+    engine.dispose()
+
+
+def test_in_memory_database_is_safe_from_many_threads() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from teamcore import ApprovalStore
+
+    with ApprovalStore() as store:
+        with ThreadPoolExecutor(8) as pool:
+            ids = list(pool.map(lambda i: store.request("k", f"s{i}", {"i": i}).id, range(64)))
+        assert len(store.list_requests("k")) == 64 == len(set(ids))
