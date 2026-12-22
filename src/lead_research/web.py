@@ -5,7 +5,8 @@
   resolved once and the connection goes to that checked address (TLS still verifies the real
   host name), so a DNS answer that changes between the check and the request (DNS rebinding)
   can't redirect it.
-* robots.txt is honoured for our user agent; a robots file that cannot be read means "don't".
+* robots.txt is honoured for our user agent, following its redirects; a robots file that cannot
+  be read means "don't".
 * One request per host per ``min_interval`` seconds, a size cap, and a timeout.
 * Pages behind a login are never requested; we have no credentials and send no cookies.
 """
@@ -23,6 +24,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
+
+REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
 
 class FetchRefused(Exception):
@@ -188,13 +191,23 @@ class PoliteFetcher:
 
     async def _load_robots(self, origin: str) -> RobotFileParser | None:
         """The site's robots rules, or None when they cannot be read (treated as "keep out")."""
+        url = f"{origin}/robots.txt"
         try:
-            response = await self._get(f"{origin}/robots.txt")
+            for _ in range(5):  # RFC 9309: follow at least five redirects
+                response = await self._get(url)
+                location = response.headers.get("location")
+                if response.status_code not in REDIRECTS or not location:
+                    break
+                url = urljoin(url, location)
+            else:
+                return None
         except HostRefused:
             raise
         except (httpx.HTTPError, FetchRefused):
             return None
         if response.status_code in (401, 403) or response.status_code >= 500:
+            return None
+        if 300 <= response.status_code < 400:
             return None
         parser = RobotFileParser()
         # A missing robots file (404) allows everything.
@@ -215,7 +228,7 @@ class PoliteFetcher:
                 raise FetchRefused(f"robots.txt disallows {url}")
             response = await self._get(url)
             location = response.headers.get("location")
-            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+            if response.status_code not in REDIRECTS or not location:
                 break
             url = urljoin(url, location)
         else:

@@ -104,6 +104,25 @@ async def test_redirects_are_rechecked() -> None:
 
 
 @respx.mock
+async def test_robots_redirects_are_followed() -> None:
+    respx.get("https://moved.test/robots.txt").mock(
+        return_value=httpx.Response(301, headers={"location": "https://www.moved.test/robots.txt"})
+    )
+    respx.get("https://www.moved.test/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+    )
+    respx.get("https://loop.test/robots.txt").mock(
+        return_value=httpx.Response(302, headers={"location": "/robots.txt"})
+    )
+    respx.get("https://bare.test/robots.txt").mock(return_value=httpx.Response(302))
+    f = fetcher()
+    assert await f.allowed("https://moved.test/")
+    assert not await f.allowed("https://moved.test/private/x")
+    assert not await f.allowed("https://loop.test/")
+    assert not await f.allowed("https://bare.test/")
+
+
+@respx.mock
 async def test_compressed_pages_are_decoded_once() -> None:
     respx.get("https://gz.test/robots.txt").mock(
         return_value=httpx.Response(
