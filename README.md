@@ -149,7 +149,8 @@ docker build -t lead-research . && docker run --rm lead-research eval
 
 `src/teamcore` is the small core shared by all five agent repos. It is vendored (copied in, the
 same in every repo) so this repo's tests, CI and image depend on nothing outside it. A test fails
-if this copy drifts from the others; `scripts/sync_core.py` copies a change across.
+if this copy no longer matches its recorded checksums, which ship with the core;
+`scripts/sync_core.py` records them and copies a change across.
 
 - **Models propose, code decides.** An `Agent` takes instructions and returns one validated
   pydantic object; a reply that fails validation goes back once with the error. Agents never act.

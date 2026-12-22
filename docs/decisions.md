@@ -9,9 +9,12 @@ public. A published package was weighed and set aside for now: it would add a re
 second repository to every change, for code that changes together with the teams that use it.
 
 Copies are kept identical by a check, not by hope. `tests/core/core.sha256` records a checksum of
-every core file and `tests/core/test_vendored.py` fails CI if a copy differs. Change the core in
-one repository, run `python scripts/sync_core.py --record`, then `python scripts/sync_core.py
-../<other repo>` for each of the others.
+every core file and `tests/core/test_vendored.py` fails CI if a file no longer matches it, so a
+core edit made without the sync step fails. The check runs inside one repository: it cannot see
+the other copies, so a change recorded here but never copied across is not caught. Change the
+core in one repository, run `python scripts/sync_core.py --record`, then `python
+scripts/sync_core.py ../<other repo>` for each of the others, and compare the manifests if in
+doubt.
 
 ## Models propose, code decides
 
