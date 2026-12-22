@@ -77,6 +77,24 @@ def research_seeds(data: dict):  # type: ignore[no-untyped-def,type-arg]
     return [Candidate.model_validate(data["candidate"])]
 
 
+async def test_a_search_outage_still_researches_the_seeds(stores) -> None:  # type: ignore[no-untyped-def]
+    from teamcore import IntegrationError
+
+    class Down:
+        async def search(self, query: str, count: int = 10) -> list[SearchResult]:
+            raise IntegrationError("brave", "HTTP 503")
+
+    crm, approvals = stores
+    data = case("qualified-with-draft")["input"]
+    script = {"query_plan": [{"queries": ["x"]}], **{k: list(v) for k, v in data["mock"].items()}}
+    research = LeadResearch(
+        ScriptedLLM(script), StaticFetcher(data["pages"]), crm, approvals, search=Down()
+    )
+    report = await research.run(ICP_, SENDER, research_seeds(data))
+    assert report.search_error and "503" in report.search_error
+    assert report.profiled == ["northwind.test"]
+
+
 async def test_empty_search_and_exclusions(stores) -> None:  # type: ignore[no-untyped-def]
     crm, approvals = stores
     llm = ScriptedLLM({"query_plan": [{"queries": ["x"]}]})

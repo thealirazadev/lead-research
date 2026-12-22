@@ -199,6 +199,8 @@ def _run(args: argparse.Namespace, crm: CRM, approvals: ApprovalStore, tracer: T
             await close(fetcher, llm, search)
 
     report = asyncio.run(go())
+    if report.search_error:
+        print(report.search_error, file=sys.stderr)
     for scored in sorted(report.scored, key=lambda s: -s.score):
         mark = "QUALIFIED" if scored.qualified else "no"
         print(f"{scored.score:>3}  {mark:<9} {scored.profile.domain}  {scored.explanation}")

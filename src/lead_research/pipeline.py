@@ -229,6 +229,7 @@ class RunReport:
     scored: list[Scored] = field(default_factory=list)
     approvals: list[str] = field(default_factory=list)
     skipped: dict[str, str] = field(default_factory=dict)
+    search_error: str | None = None
 
     @property
     def qualified(self) -> list[Scored]:
@@ -346,7 +347,12 @@ class LeadResearch:
         report = RunReport()
         ctx = RunContext(self.llm, self.tracer, Budget(max_calls=self.max_model_calls))
         with self.tracer.span("lead_run") as span:
-            candidates = list(seeds or []) + await self.discover(ctx, icp)
+            try:
+                found = await self.discover(ctx, icp)
+            except (IntegrationError, AgentOutputError, LLMError, BudgetExceeded) as exc:
+                # Search down or the planner failing must not cost the seeds their run.
+                found, report.search_error = [], f"search failed: {exc}"
+            candidates = list(seeds or []) + found
             # Written as in the config (www., a scheme, a path): compared like candidates.
             excluded = {normalise_domain(d) for d in icp.exclude_domains}
             unique = {c.domain: c for c in candidates if c.domain and c.domain not in excluded}
