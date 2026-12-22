@@ -86,6 +86,17 @@ async def test_empty_search_and_exclusions(stores) -> None:  # type: ignore[no-u
     assert report.candidates == 0
 
 
+@pytest.mark.parametrize(
+    "written", ["www.northwind.test", "https://Northwind.test/", "  NORTHWIND.TEST "]
+)
+async def test_exclusions_match_however_the_domain_is_written(stores, written: str) -> None:  # type: ignore[no-untyped-def]
+    crm, approvals = stores
+    research = LeadResearch(ScriptedLLM({}), StaticFetcher({}), crm, approvals)
+    icp = ICP_.model_copy(update={"exclude_domains": [written]})
+    report = await research.run(icp, SENDER, research_seeds(case("qualified-with-draft")["input"]))
+    assert report.candidates == 0 and report.skipped == {}
+
+
 async def test_fetch_failure_and_budget_are_reported(stores) -> None:  # type: ignore[no-untyped-def]
     crm, approvals = stores
     data = case("qualified-with-draft")["input"]

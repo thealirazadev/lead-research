@@ -36,6 +36,12 @@ class Sender(BaseModel):
     unsubscribe_hint: str = "Reply 'unsubscribe' and I won't write again."
 
 
+def normalise_domain(value: str) -> str:
+    """``https://www.Acme.com/about`` -> ``acme.com``: how domains are compared everywhere."""
+    value = value.strip().lower().removeprefix("https://").removeprefix("http://")
+    return value.removeprefix("www.").split("/")[0]
+
+
 class Candidate(BaseModel):
     name: str
     domain: str
@@ -44,8 +50,7 @@ class Candidate(BaseModel):
     @field_validator("domain")
     @classmethod
     def _normalise(cls, value: str) -> str:
-        value = value.strip().lower().removeprefix("https://").removeprefix("http://")
-        return value.removeprefix("www.").split("/")[0]
+        return normalise_domain(value)
 
 
 class Evidence(BaseModel):

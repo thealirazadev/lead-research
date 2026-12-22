@@ -49,6 +49,7 @@ from .models import (
     OutreachDraft,
     Scored,
     Sender,
+    normalise_domain,
 )
 from .web import Fetcher, FetchRefused, Page
 
@@ -346,7 +347,8 @@ class LeadResearch:
         ctx = RunContext(self.llm, self.tracer, Budget(max_calls=self.max_model_calls))
         with self.tracer.span("lead_run") as span:
             candidates = list(seeds or []) + await self.discover(ctx, icp)
-            excluded = {d.lower() for d in icp.exclude_domains}
+            # Written as in the config (www., a scheme, a path): compared like candidates.
+            excluded = {normalise_domain(d) for d in icp.exclude_domains}
             unique = {c.domain: c for c in candidates if c.domain and c.domain not in excluded}
             report.candidates = len(unique)
             known = await asyncio.to_thread(self.crm.known_domains, list(unique))
