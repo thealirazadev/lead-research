@@ -1,3 +1,4 @@
+import gzip
 from pathlib import Path
 
 import httpx
@@ -100,6 +101,27 @@ async def test_redirects_are_rechecked() -> None:
     )
     with pytest.raises(FetchRefused, match="not a public host"):
         await f2.fetch("https://a.test/away")
+
+
+@respx.mock
+async def test_compressed_pages_are_decoded_once() -> None:
+    respx.get("https://gz.test/robots.txt").mock(
+        return_value=httpx.Response(
+            200,
+            content=gzip.compress(b"User-agent: *\nDisallow: /private\n"),
+            headers={"content-encoding": "gzip", "content-type": "text/plain"},
+        )
+    )
+    respx.get("https://gz.test/").mock(
+        return_value=httpx.Response(
+            200,
+            content=gzip.compress(b"<html><body><p>compressed home</p></body></html>"),
+            headers={"content-encoding": "gzip", "content-type": "text/html"},
+        )
+    )
+    f = fetcher()
+    assert "compressed home" in (await f.fetch("https://gz.test/")).text
+    assert not await f.allowed("https://gz.test/private/x")
 
 
 @respx.mock

@@ -178,9 +178,13 @@ class PoliteFetcher:
                 body += chunk
                 if len(body) > self.max_bytes:
                     raise FetchRefused(f"{url} is larger than {self.max_bytes} bytes")
-            return httpx.Response(
-                response.status_code, headers=response.headers, content=bytes(body)
-            )
+            # The body is already decoded: drop the headers that would make httpx decode it again.
+            kept = [
+                (name, value)
+                for name, value in response.headers.multi_items()
+                if name.lower() not in ("content-encoding", "content-length")
+            ]
+            return httpx.Response(response.status_code, headers=kept, content=bytes(body))
 
     async def _load_robots(self, origin: str) -> RobotFileParser | None:
         """The site's robots rules, or None when they cannot be read (treated as "keep out")."""
