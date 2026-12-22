@@ -191,6 +191,8 @@ def draft_problems(draft: OutreachDraft) -> list[str]:
             problems.append(f"{label} has a placeholder")
         if _URL.search(text):
             problems.append(f"{label} has a link; the first emails should have none")
+    if "\n" in draft.subject or "\r" in draft.subject:
+        problems.append("subject has a line break")
     if len(draft.body.split()) > 160:
         problems.append("body is longer than 160 words")
     if [f.days_after for f in draft.follow_ups] != sorted({f.days_after for f in draft.follow_ups}):

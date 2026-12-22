@@ -138,6 +138,9 @@ def test_draft_problems() -> None:
     )
     problems = draft_problems(bad)
     assert any("placeholder" in p for p in problems) and any("link" in p for p in problems)
+    assert draft_problems(OutreachDraft(subject="Hi\nBcc: x@y.test", body="b")) == [
+        "subject has a line break"
+    ]
     assert any("160" in p for p in problems) and any("increasing" in p for p in problems)
 
 
@@ -338,6 +341,21 @@ def test_a_failed_send_is_reported_and_the_batch_goes_on(stores, tmp_path: Path)
     assert report.sent == [other] and Flaky.sent == ["hi@other.test"]
     assert "approve a fresh copy" in report.failed[first]
     assert approvals.get(first).consumed_at is not None  # never sent twice
+
+
+def test_a_message_that_cannot_be_built_keeps_its_approval(stores, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    crm, approvals = stores
+    broken = approvals.request(
+        "outreach_email",
+        "broken",
+        Email(to="hi@a.test", subject="Hi\nBcc: x@y.test", body="b", lead_domain="a.test"),
+    ).id
+    first, _ = _queue(approvals, crm)
+    for request_id in (broken, first):
+        approvals.decide(request_id, approved=True, by="ar")
+    report = send_due(approvals, crm, OutboxDir(tmp_path), SENDER)
+    assert report.sent == [first] and "cannot be built" in report.held[broken]
+    assert approvals.get(broken).consumed_at is None
 
 
 async def test_one_unreachable_site_does_not_stop_the_run(stores) -> None:  # type: ignore[no-untyped-def]

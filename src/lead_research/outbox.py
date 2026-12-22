@@ -100,12 +100,16 @@ def send_due(
             report.held[request.id] = f"daily cap of {daily_cap} reached"
             continue
         with tracer.span("send_email", approval_id=request.id, step=email.sequence_step):
+            try:  # before consuming, so a message that can't be built keeps its approval
+                message = build_message(email, sender, now=now)
+            except ValueError as exc:
+                report.held[request.id] = f"message cannot be built: {exc}"
+                continue
             try:
                 approvals.consume(request.id, email)
             except NotApproved as exc:
                 report.held[request.id] = str(exc)
                 continue
-            message = build_message(email, sender, now=now)
             try:
                 transport.send(message)
             except Exception as exc:  # one refused or failed message never stops the batch
