@@ -128,6 +128,19 @@ async def test_suppressed_contact_gets_no_draft(stores) -> None:  # type: ignore
     assert report.skipped["northwind.test"] == "contact is on the suppression list"
 
 
+def test_a_contact_written_on_the_page_counts_as_published() -> None:
+    from lead_research.pipeline import verify_profile
+    from lead_research.web import Page
+
+    page = Page("https://northwind.test/contact", "<p>Write to hello@northwind.test.</p>")
+    profile = CompanyProfile(
+        name="N", domain="x", summary="s", contact_email="Hello@northwind.test"
+    )
+    assert verify_profile(profile, [page], "northwind.test").contact_email == "hello@northwind.test"
+    other = profile.model_copy(update={"contact_email": "sales@northwind.test"})
+    assert verify_profile(other, [page], "northwind.test").contact_email is None  # not on a page
+
+
 def test_score_weights_and_required() -> None:
     profile = CompanyProfile(name="n", domain="n.test", summary="s")
     judgement = Judgement(results=[], explanation="e")

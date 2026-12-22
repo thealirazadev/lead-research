@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 import time
 from collections.abc import Awaitable, Callable
@@ -26,6 +27,7 @@ from urllib.robotparser import RobotFileParser
 import httpx
 
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 class FetchRefused(Exception):
@@ -78,7 +80,10 @@ class Page:
         lines = (" ".join(line.split()) for line in "".join(parser.parts).splitlines())
         self.text = "\n".join(line for line in lines if line)
         self.links = [urljoin(url, link) for link in parser.links]
-        self.emails = parser.emails
+        # Linked (mailto:) addresses, then any written out in the visible text: "Write to
+        # hello@acme.com" publishes an address as plainly as a link does.
+        written = (m.rstrip(".") for m in _EMAIL.findall(self.text))
+        self.emails = list(dict.fromkeys([*parser.emails, *written]))
 
 
 class Fetcher(Protocol):

@@ -38,7 +38,8 @@ flowchart LR
 - **Explained scores.** The model only judges each criterion; code computes the score from the
   campaign's weights. A required criterion that is not met disqualifies.
 - **Role addresses only.** The contact must be a role address (hello@, sales@...) published on the
-  company's own domain. Personal addresses are never harvested.
+  company's own domain, as a mailto link or written out in the page text. Personal addresses are
+  never harvested.
 - **Approval before sending.** Every email and follow-up is its own approval request. `send`
   sends only approved, unused messages whose text still matches what was approved, skips
   suppressed recipients and leads that replied, waits the right number of days for follow-ups,

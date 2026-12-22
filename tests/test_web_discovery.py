@@ -44,6 +44,11 @@ def test_page_extracts_text_links_and_emails() -> None:
     assert page.links == ["https://a.test/about"] and page.emails == ["hi@a.test"]
     encoded = Page("https://a.test/", '<a href="mailto:sales%40a.test,%20hello@a.test">x</a>')
     assert encoded.emails == ["sales@a.test", "hello@a.test"]
+    written = Page(
+        "https://a.test/",
+        '<p>Write to hello@a.test.</p><a href="mailto:hello@a.test">Mail</a><p>or sales@a.test</p>',
+    )
+    assert written.emails == ["hello@a.test", "sales@a.test"]
 
 
 def test_user_agent_must_identify() -> None:
