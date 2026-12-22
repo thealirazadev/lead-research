@@ -45,6 +45,7 @@ from .llm import (
 )
 from .mail import MailNotConfigured, SMTPClient
 from .ratelimit import Decision, MemoryRateLimiter, RateLimiter, SQLRateLimiter
+from .schema import SchemaNotReady
 from .secrets import SecretError, require, secret
 from .telemetry import Metrics, configure, metrics_
 from .tracing import JSONLExporter, MemoryExporter, Span, Tracer, current_span, redact
@@ -82,6 +83,7 @@ __all__ = [
     "RunContext",
     "SMTPClient",
     "SQLRateLimiter",
+    "SchemaNotReady",
     "ScriptedLLM",
     "SecretError",
     "Span",

@@ -23,6 +23,7 @@ from teamcore import (
     Tracer,
     close,
     configure,
+    schema,
     secret,
 )
 
@@ -35,6 +36,7 @@ from .inbox import process_inbox
 from .models import Email, LeadStatus
 from .outbox import send_due
 from .pipeline import LeadResearch, RunReport
+from .schema import HISTORIES
 from .web import PoliteFetcher
 
 VAR = Path(os.environ.get("LEADS_VAR_DIR", "var"))
@@ -68,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--workers", type=int, default=1)
     sub.add_parser("export", help="leads as CSV")
     sub.add_parser("eval", help="run the offline eval set")
+    schema.add_cli(sub)
     args = parser.parse_args(argv)
 
     if args.command == "eval":
@@ -92,6 +95,13 @@ def main(argv: list[str] | None = None) -> int:
             proxy_headers=True,
         )
         return 0
+
+    if args.command == "db":
+        engine = settings.engine()
+        try:
+            return schema.run_cli(args, engine, HISTORIES)
+        finally:
+            engine.dispose()
 
     configure("lead-research")
     engine = settings.engine()

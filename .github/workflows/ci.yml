@@ -67,6 +67,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: docker build -t lead-research .
       - run: docker run --rm lead-research eval
+      - run: docker run --rm -e DATABASE_URL=/tmp/check.db lead-research db upgrade
 
   audit:
     runs-on: ubuntu-latest

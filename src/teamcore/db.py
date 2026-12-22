@@ -4,9 +4,10 @@
 SQLite files get WAL, foreign keys and a busy timeout; ``sqlite://`` (no path) is a private
 throwaway database (a temporary file, removed with the engine), for tests and demos.
 
-``create_tables`` is how every store creates its schema. On Postgres it holds an advisory lock
-while it runs, so several workers or replicas starting at once don't race to create the same
-table (which otherwise fails one of them with a duplicate-type error).
+Store schemas are managed by migrations (``teamcore.schema``). ``create_tables`` is for tables
+that are rebuildable caches shaped by configuration (such as a vector index whose dimension is a
+setting). On Postgres it holds an advisory lock while it runs, so several workers or replicas
+starting at once don't race to create the same table.
 """
 
 from __future__ import annotations

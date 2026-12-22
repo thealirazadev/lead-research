@@ -30,9 +30,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import postgresql, sqlite
 
-from teamcore import coerce_engine, create_tables
+from teamcore import coerce_engine
+from teamcore.schema import ensure
 
 from .models import Email, LeadStatus, Scored
+from .schema import LEADS
 
 metadata = MetaData()
 leads = Table(
@@ -81,7 +83,7 @@ def _now() -> str:
 class CRM:
     def __init__(self, database: Engine | str | Path | None = None) -> None:
         self.engine, self._owned = coerce_engine(database)
-        create_tables(metadata, self.engine)
+        ensure(self.engine, LEADS)
 
     def close(self) -> None:
         if self._owned:

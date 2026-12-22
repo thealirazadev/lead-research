@@ -32,7 +32,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import postgresql, sqlite
 
-from .db import coerce_engine, create_tables
+from .db import coerce_engine
+from .schema import CORE, ensure
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ class SQLRateLimiter:
             raise ValueError("limit and window must be >= 1")
         self.engine, self._owned = coerce_engine(database)
         self.limit, self.window = limit, window
-        create_tables(metadata, self.engine)
+        ensure(self.engine, CORE)
         self._last_sweep = 0
         self._sweep_lock = threading.Lock()
 

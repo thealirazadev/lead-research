@@ -23,7 +23,8 @@ from pydantic import BaseModel
 from sqlalchemy import Column, Engine, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import RowMapping
 
-from .db import coerce_engine, create_tables
+from .db import coerce_engine
+from .schema import CORE, ensure
 
 
 class ApprovalStatus(StrEnum):
@@ -93,7 +94,7 @@ approvals = Table(
 class ApprovalStore:
     def __init__(self, database: Engine | str | Path | None = None) -> None:
         self.engine, self._owned = coerce_engine(database)
-        create_tables(metadata, self.engine)
+        ensure(self.engine, CORE)
 
     def close(self) -> None:
         if self._owned:
