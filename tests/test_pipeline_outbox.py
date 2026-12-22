@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime, timedelta
+from email import message_from_bytes
 from pathlib import Path
 
 import pytest
@@ -178,6 +179,11 @@ def test_send_due_only_sends_approved_once(stores, tmp_path: Path) -> None:  # t
     assert len(list((tmp_path / "out").glob("*.eml"))) == 1
     later = send_due(approvals, crm, outbox, SENDER, now=now + timedelta(days=4))
     assert later.sent == [follow]
+    first_id, follow_id = (m["message_id"] for m in crm.history("northwind.test"))
+    sent = [message_from_bytes(f.read_bytes()) for f in sorted((tmp_path / "out").glob("*.eml"))]
+    follow_up = next(m for m in sent if m["Message-ID"] == follow_id)
+    assert follow_up["In-Reply-To"] == first_id and follow_up["References"] == first_id
+    assert next(m for m in sent if m["Message-ID"] == first_id)["In-Reply-To"] is None
     assert send_due(approvals, crm, outbox, SENDER, now=now + timedelta(days=5)).sent == []
 
 

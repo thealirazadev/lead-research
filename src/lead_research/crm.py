@@ -170,10 +170,6 @@ class CRM:
             row = conn.execute(query).mappings().first()
         return dict(row) if row else None
 
-    def first_sent_at(self, domain: str) -> datetime | None:
-        first = self.first_message(domain)
-        return datetime.fromisoformat(first["sent_at"]) if first else None
-
     def sent_since(self, since: datetime) -> int:
         query = (
             select(func.count())

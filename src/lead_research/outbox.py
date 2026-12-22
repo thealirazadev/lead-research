@@ -26,14 +26,25 @@ class Transport(Protocol):
     def send(self, message: EmailMessage) -> None: ...
 
 
-def build_message(email: Email, sender: Sender, *, now: datetime | None = None) -> EmailMessage:
-    """The message as it goes out. Its Message-ID is how replies and bounces find the lead."""
+def build_message(
+    email: Email,
+    sender: Sender,
+    *,
+    now: datetime | None = None,
+    in_reply_to: str | None = None,
+) -> EmailMessage:
+    """The message as it goes out. Its Message-ID is how replies and bounces find the lead.
+    A follow-up names the first email in ``In-Reply-To`` and ``References``, so mail clients
+    show it in the same conversation instead of as a new, unrelated "Re:"."""
     message = EmailMessage()
     message["From"] = formataddr((sender.name, sender.email))
     message["To"] = email.to
     message["Subject"] = email.subject
     message["Date"] = format_datetime(now or datetime.now(UTC))
     message["Message-ID"] = make_msgid(domain=sender.email.rpartition("@")[2] or None)
+    if in_reply_to:
+        message["In-Reply-To"] = in_reply_to
+        message["References"] = in_reply_to
     message["List-Unsubscribe"] = f"<mailto:{sender.email}?subject=unsubscribe>"
     message.set_content(email.body)
     return message
@@ -87,17 +98,20 @@ def send_due(
         if status in (LeadStatus.REPLIED, LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED):
             report.held[request.id] = f"lead is {status}"
             continue
+        thread = None
         if email.sequence_step > 0:
-            first = crm.first_sent_at(email.lead_domain)
-            if first is None or now < first + timedelta(days=email.send_after_days):
+            first = crm.first_message(email.lead_domain)
+            sent_at = datetime.fromisoformat(first["sent_at"]) if first else None
+            if sent_at is None or now < sent_at + timedelta(days=email.send_after_days):
                 report.held[request.id] = "follow-up not due yet"
                 continue
+            thread = str(first["message_id"]) if first else None
         if sent_today >= daily_cap:
             report.held[request.id] = f"daily cap of {daily_cap} reached"
             continue
         with tracer.span("send_email", approval_id=request.id, step=email.sequence_step):
             try:  # before consuming, so a message that can't be built keeps its approval
-                message = build_message(email, sender, now=now)
+                message = build_message(email, sender, now=now, in_reply_to=thread)
             except ValueError as exc:
                 report.held[request.id] = f"message cannot be built: {exc}"
                 continue
