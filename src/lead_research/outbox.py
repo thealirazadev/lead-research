@@ -76,11 +76,7 @@ def send_due(
     tracer = tracer or Tracer(service="lead-research")
     report = SendReport()
     sent_today = crm.sent_since(now - timedelta(days=1))
-    ready = [
-        r
-        for r in approvals.list_requests("outreach_email", ApprovalStatus.APPROVED)
-        if r.consumed_at is None
-    ]
+    ready = approvals.list_requests("outreach_email", ApprovalStatus.APPROVED, unused=True)
     ready.sort(key=lambda r: (r.payload.get("sequence_step", 0), r.created_at))
     for request in ready:
         email = Email.model_validate(request.payload)
