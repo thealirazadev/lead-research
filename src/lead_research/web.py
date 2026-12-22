@@ -20,7 +20,7 @@ import time
 from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -54,7 +54,8 @@ class _Text(HTMLParser):
         if tag == "a":
             href = dict(attrs).get("href") or ""
             if href.lower().startswith("mailto:"):
-                self.emails.append(href[7:].split("?")[0].strip())
+                addresses = unquote(href[7:].split("?")[0]).split(",")
+                self.emails += [a.strip() for a in addresses if a.strip()]
             elif href:
                 self.links.append(href)
         if tag in {"p", "br", "div", "li", "h1", "h2", "h3", "section"}:

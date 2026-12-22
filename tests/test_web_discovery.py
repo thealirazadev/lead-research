@@ -42,6 +42,8 @@ def test_page_extracts_text_links_and_emails() -> None:
     assert page.text == "Title\nHello world About Mail"
     assert "hidden" not in page.text
     assert page.links == ["https://a.test/about"] and page.emails == ["hi@a.test"]
+    encoded = Page("https://a.test/", '<a href="mailto:sales%40a.test,%20hello@a.test">x</a>')
+    assert encoded.emails == ["sales@a.test", "hello@a.test"]
 
 
 def test_user_agent_must_identify() -> None:
