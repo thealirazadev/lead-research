@@ -55,6 +55,10 @@ def test_redaction_can_be_off() -> None:
 
 def test_redact_leaves_plain_text() -> None:
     assert redact("order A1001 total 42") == "order A1001 total 42"
+    # Dates and decimals are not phone numbers: SQL and amounts stay readable in traces.
+    sql = "SELECT SUM(total) FROM orders WHERE day >= '2026-01-01' AND total > 1234567.89"
+    assert redact(sql) == sql
+    assert redact("call +1 (555) 123-4567 or 555.123.4567") == "call [phone] or [phone]"
 
 
 def test_budget_counts() -> None:

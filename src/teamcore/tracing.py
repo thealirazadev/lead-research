@@ -26,13 +26,20 @@ from opentelemetry.trace import Status, StatusCode
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE = re.compile(r"(?<!\w)\+?\d[\d\s().-]{7,}\d(?!\w)")
 _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+# Digit runs the phone pattern would catch that are not phone numbers: an ISO date (in SQL, in an
+# error) and a plain decimal (an amount, a duration).
+_NOT_PHONE = re.compile(r"\d{4}-\d{2}-\d{2}|\d+\.\d+")
+
+
+def _phone(match: re.Match[str]) -> str:
+    return match.group(0) if _NOT_PHONE.fullmatch(match.group(0)) else "[phone]"
 
 
 def redact(text: str) -> str:
     """Mask emails, phone numbers and card-like digit runs."""
     text = _EMAIL.sub("[email]", text)
     text = _CARD.sub("[number]", text)
-    return _PHONE.sub("[phone]", text)
+    return _PHONE.sub(_phone, text)
 
 
 def _redact_value(value: Any, redactor: Callable[[str], str]) -> Any:
