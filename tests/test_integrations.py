@@ -321,6 +321,23 @@ def test_html_only_reply(crm: CRM) -> None:
     assert classify(bytes(msg), crm).kind is Kind.UNSUBSCRIBE
 
 
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        "<blockquote>Hi Pat<br>Reply 'unsubscribe' and I won't write again.</blockquote>",
+        "<div class='gmail_quote'>Reply &#39;unsubscribe&#39; to stop.</div>",
+        "<p>On Mon, Jordan wrote:</p><p>Reply 'unsubscribe' to stop.</p>",
+        "<hr><b>From:</b> Jordan<br>Reply 'unsubscribe' to stop.",
+    ],
+)
+def test_html_reply_ignores_the_quoted_footer(crm: CRM, quoted: str) -> None:
+    msg = EmailMessage()
+    msg["From"] = "hello@northwind.test"
+    msg["Subject"] = "Re: Hello"
+    msg.set_content(f"<div>Sounds good, let&#39;s talk Tuesday.</div>{quoted}", subtype="html")
+    assert classify(bytes(msg), crm).kind is Kind.REPLY
+
+
 def test_bounces(crm: CRM) -> None:
     hard = classify(dsn("hello@northwind.test", "failed", "5.1.1"), crm)
     assert (hard.kind, hard.address, hard.domain) == (

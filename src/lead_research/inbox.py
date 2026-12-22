@@ -20,6 +20,7 @@ keywords fall back to ``\\Seen`` (and then only unread mail is read).
 
 from __future__ import annotations
 
+import html
 import imaplib
 import re
 import ssl
@@ -49,6 +50,9 @@ _UNSUBSCRIBE = re.compile(
 )
 _QUOTE_START = re.compile(r"^(on .+ wrote:|-+ ?original message ?-+|from: )", re.IGNORECASE)
 _BOUNCE_SENDERS = ("mailer-daemon@", "postmaster@")
+# Where an HTML reply starts quoting the original (which carries our unsubscribe footer).
+_QUOTED_HTML = re.compile(r"<blockquote|<div[^>]*\bclass=[\"']?gmail_quote", re.IGNORECASE)
+_HTML_BREAK = re.compile(r"<br\s*/?>|<hr[^>]*>|</(?:p|div|li|tr|h[1-6])\s*>", re.IGNORECASE)
 
 
 class Kind(StrEnum):
@@ -91,7 +95,8 @@ def _new_text(message: EmailMessage) -> str:
     body = message.get_body(preferencelist=("plain", "html"))
     text = body.get_content() if body is not None else ""
     if body is not None and body.get_content_type() == "text/html":
-        text = re.sub(r"<[^>]+>", " ", text)
+        text = _QUOTED_HTML.split(text, maxsplit=1)[0]
+        text = html.unescape(re.sub(r"<[^>]+>", " ", _HTML_BREAK.sub("\n", text)))
     lines = []
     for line in str(text).splitlines():
         if line.lstrip().startswith(">") or _QUOTE_START.match(line.strip()):
