@@ -206,7 +206,8 @@ class PoliteFetcher:
             raise
         except (httpx.HTTPError, FetchRefused):
             return None
-        if response.status_code in (401, 403) or response.status_code >= 500:
+        # Forbidden, rate limited (429: the site asks us to back off) or broken: keep out.
+        if response.status_code in (401, 403, 429) or response.status_code >= 500:
             return None
         if 300 <= response.status_code < 400:
             return None

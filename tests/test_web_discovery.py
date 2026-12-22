@@ -78,6 +78,17 @@ async def test_missing_robots_allows_but_server_error_refuses() -> None:
 
 
 @respx.mock
+async def test_rate_limited_robots_keeps_out() -> None:
+    respx.get("https://busy.test/robots.txt").mock(return_value=httpx.Response(429))
+    page = respx.get("https://busy.test/").mock(return_value=html("ok"))
+    f = fetcher()
+    with pytest.raises(FetchRefused, match="robots"):
+        await f.fetch("https://busy.test/")
+    assert not page.called
+    await f.aclose()
+
+
+@respx.mock
 async def test_redirects_are_rechecked() -> None:
     respx.get("https://a.test/robots.txt").mock(return_value=httpx.Response(404))
     respx.get("https://a.test/").mock(
