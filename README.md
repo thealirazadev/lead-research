@@ -159,7 +159,8 @@ if this copy no longer matches its recorded checksums, which ship with the core;
 - **Approvals are a gate in code.** `ApprovalStore.consume(request_id, payload)` succeeds only if
   a named person approved that exact payload (bound to its SHA-256) and nobody has used the
   approval. Editing after approval voids it; consuming is one conditional `UPDATE`, so two workers
-  can't both act. Reviewers decide in a web screen or over a JSON API (see below).
+  can't both act. Reviewers decide in a web screen or over a JSON API (see Review screen
+  above).
 - **Storage on SQLite or Postgres.** Every store uses SQLAlchemy Core. `DATABASE_URL` takes a
   SQLite path for one host or a `postgresql://` URL for anything shared; CI runs the store tests on
   both.
